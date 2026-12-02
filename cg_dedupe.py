@@ -7,6 +7,10 @@ GUI 与查重核心均位于单个 Python 文件中。
 from __future__ import annotations
 
 import json
+import base64
+import binascii
+import zlib
+import math
 import datetime
 import faulthandler
 import hashlib
@@ -33,9 +37,11 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Callable
 
-# 与编辑器、照片墙共用一份 APPDATA 目录快照；本文件的删除安全预检
-# 继续使用原有实时 scandir 路径，不信任快照来决定删除内容。
-from nfo_utils import DirectorySnapshotCache
+# 目录快照是 nfo_utils 的可选加速能力：旧版共享工具文件未必提供此类。
+# 缺少时继续使用本文件内已经实现的实时 os.scandir 扫描，不替换 nfo_utils。
+# 删除/移动的安全预检始终使用实时文件系统状态，不能依赖缓存快照。
+import nfo_utils as _nfo_utils
+DirectorySnapshotCache = getattr(_nfo_utils, "DirectorySnapshotCache", None)
 
 DATA_DIR_NAME = "CGDedupe_Data"
 
@@ -235,6 +241,62 @@ def ffprobe_binary() -> str | None:
         if os.path.isfile(candidate):
             return candidate
     return shutil.which("ffprobe.exe") or shutil.which("ffprobe")
+
+
+def _windows_executable_is_gui(path: str) -> bool:
+    """只读取 PE 头（不到 150 字节），拒绝打开 GUI 版 MediaInfo 来探测版本。"""
+    try:
+        with open(path, 'rb') as stream:
+            head=stream.read(64)
+            if len(head)<64 or head[:2]!=b'MZ':return False
+            pe_offset=int.from_bytes(head[0x3c:0x40],'little')
+            if not (64<=pe_offset<=4*1024*1024):return False
+            stream.seek(pe_offset)
+            block=stream.read(96)
+            if len(block)<94 or block[:4]!=b'PE\x00\x00':return False
+            magic=int.from_bytes(block[24:26],'little')
+            if magic not in (0x10b,0x20b):return False
+            subsystem=int.from_bytes(block[24+68:24+70],'little')
+            return subsystem==2  # IMAGE_SUBSYSTEM_WINDOWS_GUI；3 则为控制台程序
+    except (OSError,ValueError,OverflowError):
+        return False
+
+
+def mediainfo_binary() -> str | None:
+    """只寻找 MediaInfo *CLI*；不用 MediaInfo 图形版，免得误启动窗口。"""
+    candidates = (
+        resource_path("mediainfo.exe"),
+        resource_path("MediaInfoCLI.exe"),
+        resource_path("bin/mediainfo.exe"),
+        resource_path("tools/mediainfo.exe"),
+        str(application_dir() / "mediainfo.exe"),
+        str(application_dir() / "tools" / "mediainfo.exe"),
+    )
+    found = list(candidates)
+    found.extend([shutil.which("mediainfo"), shutil.which("mediainfo.exe")])
+    checked = set()
+    for candidate in found:
+        if not candidate or not os.path.isfile(candidate):
+            continue
+        key = ntpath.normcase(os.path.abspath(candidate))
+        if key in checked:
+            continue
+        checked.add(key)
+        if _windows_executable_is_gui(candidate):
+            continue
+        try:
+            # Windows 的 MediaInfo 图形版也可能叫 MediaInfo.exe；先检查 PE 子系统。
+            response = subprocess.run(
+                [candidate, "--Version"], stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=2.5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            sample = (response.stdout + response.stderr)[:4096].decode("utf-8", "replace").lower()
+            if response.returncode == 0 and "mediainfo" in sample and ("command" in sample or "lib" in sample):
+                return candidate
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return None
 
 
 def nt_key(path: str) -> str:
@@ -1206,7 +1268,13 @@ def scan_library(
     entries, errors = [], []
     cache = None
     shared_cache = None  # 只在扫描管理线程操作 SQLite，避免跨线程连接。
-    directory_cache = DirectorySnapshotCache()  # 自动启用单库目录快照；失败则实时扫描
+    # 保留对新版 nfo_utils 目录快照的支持；旧版缺少该类时安全回退为实时枚举。
+    directory_cache = None
+    if DirectorySnapshotCache is not None:
+        try:
+            directory_cache = DirectorySnapshotCache()
+        except (OSError, sqlite3.Error, ValueError) as error:
+            errors.append(f"目录快照不可用，改为实时扫描：{error}")
     snapshot = {}
     if cache_path is not None:
         try:
@@ -1316,10 +1384,12 @@ def scan_library(
     finally:
         if cache_report is not None:
             cache_report.update(stats)
-            cache_report["directory_cache_hits"] = directory_cache.cache_hits
-            cache_report["directory_cache_rescanned"] = directory_cache.scanned_folders
-            cache_report["directory_cache_failures"] = directory_cache.failed_folders
-        directory_cache.close()
+            # 无快照插件时，实时 scandir 是完整的正常扫描，不应视为失败。
+            cache_report["directory_cache_hits"] = (directory_cache.cache_hits if directory_cache is not None else 0)
+            cache_report["directory_cache_rescanned"] = (directory_cache.scanned_folders if directory_cache is not None else visited)
+            cache_report["directory_cache_failures"] = (directory_cache.failed_folders if directory_cache is not None else 0)
+        if directory_cache is not None:
+            directory_cache.close()
         if cache is not None:
             try:
                 cache.close()
@@ -1358,6 +1428,351 @@ def format_fps(value) -> str:
     return "—"
 
 
+# 仅新增 JSON 字段，绝不改动 video_cache SQLite 表/既有键。
+# v2/v3 均兼容：v3 有原始 JSON 时本地升级到 v4，绝不强制重读 115。
+VIDEO_INFO_SCHEMA = 4
+VIDEO_INFO_COMPAT_SCHEMAS = (2, 3, 4)
+
+
+def _jasna_json_from_comment(comment: str) -> dict | None:
+    """只解析真实媒体标签里的 Jasna JSON，不根据文件名臆测处理配置。
+
+    兼容 `前缀文字 {"jasna":...} 后缀文字`；有限长解析避免异常元数据阻塞 GUI。
+    """
+    if not isinstance(comment, str) or not comment or len(comment) > 262144:
+        return None
+    matches = list(re.finditer(r'"jasna"\s*:', comment, re.I))
+    if not matches:
+        return None
+    decoder = json.JSONDecoder()
+    for match in matches[:8]:
+        start = max(0, match.start() - 65536)
+        candidates = [m.start() for m in re.finditer(r"\{", comment[start:match.start()])]
+        for offset in reversed(candidates[-128:]):
+            try:
+                obj, _end = decoder.raw_decode(comment[start + offset:])
+            except (ValueError, TypeError):
+                continue
+            if isinstance(obj, dict) and obj.get("jasna"):
+                return obj
+    return None
+
+
+def extract_jasna_tags(streams: list[dict], container: dict) -> dict | None:
+    """容器和视频/音频轨 tag 都可能保存 Comment，先用视频轨、再用容器。"""
+    video_tracks = [row for row in streams if isinstance(row, dict)
+                    and row.get("codec_type") == "video"
+                    and not (row.get("disposition") or {}).get("attached_pic")]
+    other_tracks = [row for row in streams if isinstance(row, dict)
+                    and row not in video_tracks]
+    # 与实际主视频轨保持一致；然后容器标签，最后才尝试其他轨道。
+    candidates = [*video_tracks, container, *other_tracks]
+    for item in candidates:
+        tags = item.get("tags")
+        if not isinstance(tags, dict):
+            continue
+        # 优先 Comment / Description；但不同容器可能把 JSON 存在自定义 tag。
+        items = sorted(tags.items(), key=lambda pair: (
+            0 if str(pair[0]).casefold() in {"comment", "description", "synopsis"} else 1
+        ))
+        for _key, value in items:
+            if not isinstance(value, str) or '"jasna"' not in value.casefold():
+                continue
+            found = _jasna_json_from_comment(value)
+            if found is not None:
+                return found
+    return None
+
+
+def _jasna_model_label(jasna: dict | None) -> str:
+    """跟随 MediaInfo for Jasna 2.1.14 的设置名称，不代表实测画质。"""
+    if not isinstance(jasna, dict):
+        return ""
+    ltx = jasna.get("ltx")
+    if not isinstance(ltx, dict):
+        return "BasicVSR++ (老模型)"
+    weights = str(ltx.get("weights") or ltx.get("model") or "").casefold()
+    if "trial" in weights:
+        return "LTX · 试用测速"
+    if "distill1" in weights or "ltx-basic" in weights:
+        return "LTX · 基础画质"
+    if "distill2" in weights or weights == "ltx":
+        return "LTX · 标准画质"
+    if "distill4" in weights or "ltx-4step" in weights:
+        return "LTX · 良好画质"
+    if "distill8" in weights or "ltx-8step" in weights:
+        return "LTX · 高画质"
+    if "ltx-restore" in weights or "undistilled" in weights:
+        return "LTX · 顶级画质"
+    return "LTX · 未知档位"
+
+
+def _jasna_overlap(jasna: dict | None) -> str:
+    if not isinstance(jasna, dict):
+        return ""
+    ltx = jasna.get("ltx")
+    if isinstance(ltx, dict):
+        val = ltx.get("overlap")
+        if val is not None and not isinstance(val, bool):
+            try:
+                num = float(val)
+                if math.isfinite(num) and num >= 0:
+                    return f"{math.floor(num + .5)} 帧"
+            except (TypeError, ValueError, OverflowError):
+                pass
+        hop = ltx.get("window_hop")
+        if hop is not None and not isinstance(hop, bool):
+            try:
+                value = 121 - float(hop)
+                if math.isfinite(value) and 0 < value < 121:
+                    return f"{math.floor(value + .5)} 帧"
+            except (TypeError, ValueError, OverflowError):
+                pass
+    val = jasna.get("temporal_overlap")
+    if val is not None and not isinstance(val, bool):
+        try:
+            num = float(val)
+            if math.isfinite(num) and num >= 0:
+                return f"{math.floor(num + .5)} 帧"
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return ""
+
+
+def _jasna_cq(jasna: dict | None) -> str:
+    if not isinstance(jasna, dict):
+        return ""
+    output = jasna.get("output")
+    options = output.get("encoder_options") if isinstance(output, dict) else None
+    value = options.get("cq") if isinstance(options, dict) else None
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, (int, float)):
+        return f"{value:g}" if math.isfinite(float(value)) else ""
+    text = str(value).strip()
+    return text[:24] if text and re.fullmatch(r"\d+(?:\.\d+)?", text) else ""
+
+
+def is_current_video_info(info: dict | None) -> bool:
+    return (isinstance(info, dict) and bool(info.get("verified"))
+            and info.get("metadata_schema") in VIDEO_INFO_COMPAT_SCHEMAS)
+
+
+def format_video_bitrate(value) -> str:
+    """MediaInfo/ffprobe bit_rate 使用十进制 bit/s，不可按 1024 换算。"""
+    try:
+        num = int(value)
+        if num <= 0:
+            return "—"
+    except (TypeError, ValueError, OverflowError):
+        return "—"
+    if num >= 1000000:
+        return f"{num / 1000000:.2f} Mb/s"
+    if num >= 1000:
+        return f"{num / 1000:.0f} kb/s"
+    return f"{num} b/s"
+
+
+def bitrate_cell(info: dict) -> tuple[str, str]:
+    """视频轨优先；仅有容器码率时必须显式标注来源。"""
+    if not info.get("verified"):
+        return "—", "尚未读取到真实视频轨信息"
+    video = info.get("video_bitrate")
+    total = info.get("overall_bitrate")
+    if is_current_video_info(info):
+        if video:
+            label = format_video_bitrate(video)
+            source = info.get("probe_engine") or "ffprobe（历史记录）"
+            tip = f"视频轨码率：{label}（{source} 视频轨信息）"
+            if total:
+                tip += f"\n容器总体码率：{format_video_bitrate(total)}（含音频及容器开销）"
+            return label, tip
+        if total:
+            label = format_video_bitrate(total)
+            return f"总体 {label}", (
+                "无法从视频轨读取独立码率；展示的是容器总体码率，含音频、其他轨道及封装开销。"
+                f"\n容器总体码率：{label}"
+            )
+        return "—", "视频轨和容器均未报告有效码率"
+    old = info.get("bitrate")
+    if old:
+        return f"旧缓存 {format_video_bitrate(old)}", (
+            "旧版缓存未区分视频轨与容器总体码率；来源未知。\n"
+            "选中此视频点击读取视频信息可按需补充，不会清空旧缓存。"
+        )
+    return "—", "旧版缓存未保存码率来源；可按需补读"
+
+
+def _probe_store_raw(info: dict, parsed: dict) -> dict:
+    """仅存上限内的压缩解析 JSON，未来增加字段优先本地重算，不重读115。"""
+    try:
+        payload = json.dumps(parsed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(payload) <= 512 * 1024:
+            encoded = base64.b64encode(zlib.compress(payload, 6)).decode("ascii")
+            if len(encoded) <= 256 * 1024:
+                info["raw_probe_z"] = encoded
+    except (TypeError, ValueError, MemoryError):
+        pass
+    return info
+
+
+def _reparse_cached_video_info(info: dict) -> dict:
+    """离线重解析 v3 原始媒体 JSON；有界解压，绝不打开云端视频。
+
+    原 14 天 TTL 不因本地字段重新解析而延长；失败则保留历史已验证信息。
+    """
+    if not isinstance(info, dict) or not info.get("verified"):
+        return info
+    if info.get("metadata_schema") == VIDEO_INFO_SCHEMA:
+        return info
+    packed = info.get("raw_probe_z")
+    if not isinstance(packed, str) or not packed or len(packed) > 256 * 1024:
+        return info
+    engine = str(info.get("probe_engine") or "").casefold()
+    parse = (parse_mediainfo_result if "mediainfo" in engine else
+             parse_ffprobe_result if "ffprobe" in engine else None)
+    if parse is None:
+        return info
+    try:
+        compressed = base64.b64decode(packed, validate=True)
+        z = zlib.decompressobj()
+        payload = z.decompress(compressed, 512 * 1024 + 1)
+        if len(payload) > 512 * 1024 or z.unconsumed_tail or not z.eof or z.unused_data:
+            return info
+        raw = json.loads(payload.decode("utf-8"))
+        fresh = parse(raw)
+        if not fresh.get("verified"):
+            return info
+        fresh["probe_engine"] = info.get("probe_engine")
+        for key in ("probe_elapsed_ms", "probe_fallback"):
+            if key in info:
+                fresh[key] = info[key]
+        fresh["raw_probe_z"] = packed
+        return fresh
+    except (ValueError, TypeError, MemoryError, zlib.error, UnicodeError, binascii.Error):
+        return info
+
+
+def _mi_int(value) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        if isinstance(value, str):
+            text = value.strip().replace(" ", "").replace(",", "")
+            if not re.fullmatch(r"\d+(?:\.\d+)?", text):
+                return None
+            number = int(float(text))
+        else:
+            number = int(value)
+        return number if number > 0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _mi_bitrate(value) -> int | None:
+    """MediaInfo JSON 通常输出 bit/s 数值；兼容显式 SI 单位但不猜数。"""
+    result = _mi_int(value)
+    if result is not None:
+        return result
+    if not isinstance(value, str):
+        return None
+    match = re.search(r"([\d.,\s]+)\s*(G|M|k)?(?:b/s|bps|bit/s)", value, re.I)
+    if not match:
+        return None
+    try:
+        amount = float(match.group(1).replace(" ", "").replace(",", ""))
+        multiplier = {"g": 1e9, "m": 1e6, "k": 1e3}.get((match.group(2) or "").lower(), 1)
+        bits = round(amount * multiplier)
+        return bits if 0 < bits < 1e13 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _mi_duration(value) -> float | None:
+    """MediaInfo CLI JSON 的纯数值 Duration 用毫秒；非数值不臆测。"""
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        try:
+            duration = float(text) / 1000.0
+            return duration if 0 < duration < 2e7 else None
+        except (ValueError, OverflowError):
+            return None
+    m = re.fullmatch(r"(\d{1,3}):(\d{2}):(\d{2})(?:[.,](\d+))?", text)
+    if m:
+        return int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3]) + float("0." + (m[4] or "0"))
+    return None
+
+
+def _mi_jasna(tracks: list[dict]) -> dict | None:
+    """MediaInfo CLI 的 Comment 可能在 General、Video、extra 中。"""
+    for track in tracks:
+        if not isinstance(track, dict):
+            continue
+        fields = []
+        for key, value in track.items():
+            if isinstance(value, str) and '"jasna"' in value.casefold():
+                fields.append((key, value))
+            elif isinstance(value, dict):
+                fields.extend((subkey, subvalue) for subkey, subvalue in value.items()
+                              if isinstance(subvalue, str) and '"jasna"' in subvalue.casefold())
+        fields.sort(key=lambda item: 0 if any(w in str(item[0]).lower()
+                                             for w in ("comment", "description")) else 1)
+        for _key, value in fields[:32]:
+            result = _jasna_json_from_comment(value)
+            if result:
+                return result
+    return None
+
+
+def parse_mediainfo_result(data: dict) -> dict:
+    """解析官方 MediaInfo CLI --Output=JSON 输出；与 ffprobe 共用七项字段。"""
+    media = data.get("media") if isinstance(data, dict) else None
+    tracks = media.get("track") if isinstance(media, dict) else None
+    if not isinstance(tracks, list):
+        raise ValueError("MediaInfo CLI 返回数据缺少 media.track")
+    general = next((t for t in tracks if isinstance(t, dict)
+                    and str(t.get("@type", "")).lower() == "general"), {})
+    videos = [t for t in tracks if isinstance(t, dict)
+              and str(t.get("@type", "")).lower() == "video"
+              and str(t.get("Format") or "").upper() not in {"JPEG", "PNG", "MJPEG", "GIF"}]
+    video = next((t for t in videos if _mi_int(t.get("Width"))
+                  and _mi_int(t.get("Height"))), videos[0] if videos else {})
+    width = _mi_int(video.get("Width")) or 0
+    height = _mi_int(video.get("Height")) or 0
+    fps = format_fps(video.get("FrameRate") or video.get("FrameRate_Original"))
+    if fps == "—" and video.get("FrameRate_Num") and video.get("FrameRate_Den"):
+        fps = format_fps(f"{video['FrameRate_Num']}/{video['FrameRate_Den']}")
+    audio = sorted({str(t.get("Format") or "").upper() for t in tracks
+                    if isinstance(t, dict) and str(t.get("@type", "")).lower() == "audio"
+                    and t.get("Format")})
+    jasna = _mi_jasna([video, general, *tracks])
+    video_rate = _mi_bitrate(video.get("BitRate"))
+    overall_rate = _mi_bitrate(general.get("OverallBitRate"))
+    hdr_fields = " ".join(str(video.get(name) or "") for name in
+                          ("HDR_Format", "transfer_characteristics", "colour_primaries"))
+    return {
+        "metadata_schema": VIDEO_INFO_SCHEMA,
+        "jasna_model": _jasna_model_label(jasna),
+        "jasna_cq": _jasna_cq(jasna),
+        "jasna_overlap": _jasna_overlap(jasna),
+        "jasna_version": str(jasna.get("jasna") or "")[:64] if jasna else "",
+        "video_bitrate": video_rate,
+        "overall_bitrate": overall_rate,
+        "width": width, "height": height,
+        "resolution": classify_resolution(width, height),
+        "fps": fps,
+        "codec": str(video.get("Format") or video.get("CodecID") or "—").upper(),
+        "audio": "、".join(audio),
+        "size": _mi_int(general.get("FileSize")),
+        "duration": _mi_duration(general.get("Duration") or video.get("Duration")),
+        "bitrate": video_rate or overall_rate,
+        "hdr": "HDR" if re.search(r"HDR|PQ|SMPTE.?2084|HLG|DOLBY.VISION", hdr_fields, re.I) else "",
+        "verified": bool(width and height),
+    }
+
+
 def parse_ffprobe_result(data: dict) -> dict:
     if not isinstance(data, dict):
         raise ValueError("ffprobe JSON 根节点不是对象")
@@ -1391,7 +1806,17 @@ def parse_ffprobe_result(data: dict) -> dict:
     fps = format_fps(video.get("avg_frame_rate"))
     if fps == "—":
         fps = format_fps(video.get("r_frame_rate"))
+    jasna = extract_jasna_tags(streams, fmt)
+    video_rate = to_int(video.get("bit_rate"))
+    overall_rate = to_int(fmt.get("bit_rate"))
     return {
+        "metadata_schema": VIDEO_INFO_SCHEMA,
+        "jasna_model": _jasna_model_label(jasna),
+        "jasna_cq": _jasna_cq(jasna),
+        "jasna_overlap": _jasna_overlap(jasna),
+        "jasna_version": str(jasna.get("jasna") or "")[:64] if jasna else "",
+        "video_bitrate": video_rate,
+        "overall_bitrate": overall_rate,
         "width": width,
         "height": height,
         "resolution": classify_resolution(width, height),
@@ -1400,7 +1825,7 @@ def parse_ffprobe_result(data: dict) -> dict:
         "audio": "、".join(audio),
         "size": to_int(fmt.get("size")),
         "duration": to_float(fmt.get("duration")),
-        "bitrate": to_int(video.get("bit_rate") or fmt.get("bit_rate")),
+        "bitrate": video_rate or overall_rate,  # 兼容旧字段；显示时必须区分来源。
         "hdr": ("HDR" if str(video.get("color_transfer") or "").casefold()
                 in {"smpte2084", "arib-std-b67"} else ""),
         "verified": bool(width and height),
@@ -1458,51 +1883,117 @@ class Interrupted(Exception):
     """正常取消后台任务，不属于扫描/探测错误。"""
 
 
-def run_ffprobe(
-    binary: str, target: str, stop_event: threading.Event, timeout=15
-) -> dict:
-    """ffprobe 是外部子进程，超时/停止都杀掉它，避免 CD2 挂载 I/O 卡死应用。"""
-    command = [
-        binary, "-hide_banner", "-v", "error",
-        "-probesize", "2000000", "-analyzeduration", "1000000",
-        "-show_entries",
-        ("stream=codec_type,codec_name,width,height,avg_frame_rate,"
-         "r_frame_rate,bit_rate,color_transfer:stream_disposition=attached_pic:format=duration,size,bit_rate"),
-        "-of", "json", "-i", target,
-    ]
+def _probe_json_subprocess(command: list[str], stop_event: threading.Event,
+                           timeout: float, engine: str) -> dict:
+    """每部视频一个解析进程；共同超时、停止、无 shell 和输出大小保护。"""
     proc = subprocess.Popen(
         command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
-    started = time.monotonic()
+    start = time.monotonic()
     try:
         while True:
             if stop_event.is_set():
                 raise Interrupted()
-            if time.monotonic() - started > timeout:
-                raise TimeoutError(f"视频探测超过 {timeout} 秒")
+            if time.monotonic() - start > timeout:
+                raise TimeoutError(f"{engine} 探测超过 {timeout:g} 秒")
             try:
                 stdout, stderr = proc.communicate(timeout=0.25)
                 break
             except subprocess.TimeoutExpired:
                 continue
         if proc.returncode:
-            raise OSError(
-                stderr.decode("utf-8", errors="replace").strip()[:180]
-                or f"ffprobe 返回错误 {proc.returncode}"
-            )
-        info = parse_ffprobe_result(json.loads(stdout.decode("utf-8", "replace")))
-        if not info.get("verified"):
-            raise ValueError("视频中未发现可识别的视频轨道")
-        return info
+            raise OSError(stderr.decode("utf-8", "replace").strip()[:180]
+                          or f"{engine} 返回错误 {proc.returncode}")
+        if len(stdout) > 2 * 1024 * 1024:
+            raise ValueError(f"{engine} 元数据输出超过 2MB 安全上限")
+        data = json.loads(stdout.decode("utf-8-sig", "replace"))
+        if not isinstance(data, dict):
+            raise ValueError(f"{engine} 未返回有效 JSON 对象")
+        return data
     finally:
         if proc.poll() is None:
             proc.kill()
             try:
-                proc.communicate(timeout=3)
+                proc.communicate(timeout=2)
             except subprocess.TimeoutExpired:
-                # 不阻塞 GUI；ffprobe 已收到 kill。
                 pass
+
+
+def run_ffprobe(binary: str, target: str, stop_event: threading.Event,
+                timeout=15) -> dict:
+    """原 ffprobe 快速扫描仍可独立使用；不会解码视频帧。"""
+    command = [
+        binary, "-hide_banner", "-v", "error",
+        "-probesize", "2000000", "-analyzeduration", "1000000",
+        "-show_entries",
+        ("stream=codec_type,codec_name,width,height,avg_frame_rate,"
+         "r_frame_rate,bit_rate,color_transfer:stream_disposition=attached_pic:"
+         "stream_tags:format=duration,size,bit_rate:format_tags"),
+        "-of", "json", "-i", target,
+    ]
+    raw = _probe_json_subprocess(command, stop_event, timeout, "ffprobe")
+    info = parse_ffprobe_result(raw)
+    if not info.get("verified"):
+        raise ValueError("ffprobe 未发现有效视频轨")
+    info["probe_engine"] = "ffprobe"
+    return _probe_store_raw(info, raw)
+
+
+def run_mediainfo(binary: str, target: str, stop_event: threading.Event,
+                  timeout=15) -> dict:
+    """MediaInfo CLI 原生 JSON；无需依赖 GUI 版，也不读解码后的视频帧。"""
+    raw = _probe_json_subprocess([binary, "--Output=JSON", target], stop_event,
+                                 timeout, "MediaInfo CLI")
+    info = parse_mediainfo_result(raw)
+    if not info.get("verified"):
+        raise ValueError("MediaInfo CLI 未发现有效视频轨")
+    info["probe_engine"] = "MediaInfo CLI"
+    return _probe_store_raw(info, raw)
+
+
+def run_video_probe(target: str, kind: str, stop_event: threading.Event,
+                    timeout: float, ffprobe: str | None, mediainfo: str | None,
+                    mode: str = "auto") -> dict:
+    """自动只运行一个可用引擎；明确失败且剩余超时时才调用一次后备。"""
+    if mode not in {"auto", "ffprobe_first", "ffprobe_only", "mediainfo_only"}:
+        mode = "auto"
+    if mode == "mediainfo_only":
+        choices = [("mediainfo", mediainfo)]
+    elif mode == "ffprobe_only":
+        choices = [("ffprobe", ffprobe)]
+    elif mode == "ffprobe_first" or kind == "url":
+        # URL 优先交由已知支持网络流的 ffprobe；自动模式对 URL 不尝试 MediaInfo。
+        choices = [("ffprobe", ffprobe), ("mediainfo", mediainfo)] if kind != "url" else [("ffprobe", ffprobe)]
+    else:
+        # Windows/CD2 挂载路径首选 MediaInfo CLI，ffprobe 是可靠后备。
+        choices = [("mediainfo", mediainfo), ("ffprobe", ffprobe)]
+    available = [(engine, binary) for engine, binary in choices if binary]
+    if not available:
+        raise FileNotFoundError("未找到适合当前模式的 MediaInfo CLI 或 ffprobe.exe")
+    overall_start = time.monotonic()
+    deadline = overall_start + max(1.0, float(timeout))
+    errors = []
+    for index, (engine, binary) in enumerate(available):
+        remaining = deadline - time.monotonic()
+        if remaining < 0.75:
+            break
+        if stop_event.is_set():
+            raise Interrupted()
+        try:
+            result = (run_mediainfo if engine == "mediainfo" else run_ffprobe)(
+                binary, target, stop_event, timeout=remaining)
+            result["probe_elapsed_ms"] = round((time.monotonic() - overall_start) * 1000)
+            result["probe_fallback"] = index > 0
+            return result
+        except Interrupted:
+            raise
+        except (OSError, ValueError, TimeoutError, json.JSONDecodeError) as exc:
+            errors.append(f"{engine}: {str(exc)[:100]}")
+            # 不在超时后重新打开远程文件，避免最坏情况下把等待翻倍。
+            if isinstance(exc, TimeoutError):
+                break
+    raise OSError(" / ".join(errors) if errors else "媒体探测超时，未启动后备解析器")
 
 
 class MediaIndex:
@@ -1539,6 +2030,18 @@ class MediaIndex:
                         found[key] = data
                 except (TypeError, ValueError):
                     pass
+        # 仅对具有原始压缩 JSON 的旧记录执行本地字段升级。
+        # 使用 UPDATE details_json 保留 recorded_at，避免把过期视频变成永久缓存。
+        updates = []
+        for key, stored in list(found.items()):
+            upgraded = _reparse_cached_video_info(stored)
+            if upgraded is not stored:
+                found[key] = upgraded
+                updates.append((json.dumps(upgraded, ensure_ascii=False), key))
+        if updates:
+            self.connection.executemany(
+                "UPDATE video_cache SET details_json=? WHERE target=?", updates)
+            self.connection.commit()
         return {target: found.get(target_identity(target), found.get(target))
                 for target in unique if target_identity(target) in found or target in found}
 
@@ -3400,7 +3903,10 @@ class ScanWorker(QtCore.QThread):
                         info = saved.get(row.target)
                         if info is not None:
                             row.info = dict(info)
-                            row.info_status = "缓存命中（14天）"
+                            row.info_status = (
+                                "缓存命中（14天）" if is_current_video_info(info)
+                                else "缓存命中（旧版字段，待补读）"
+                            )
                             restored += 1
                 except (OSError, sqlite3.Error) as exc:
                     errors.append(f"视频参数缓存读取失败：{exc}")
@@ -3431,9 +3937,9 @@ class ProbeWorker(QtCore.QThread):
     """有界视频探测队列。
 
     Qt 信号只从管理 QThread 发出，GUI 更新留给主线程。
-    外层 QThread 负责 SQLite 缓存；线程池仅调用 ffprobe 子进程。
-    同时存在的 ffprobe 最大 1～2 个，不一次提交所有任务。
-    所有停止事件都是 set() 表示请求停止。
+    外层 QThread 负责 SQLite；线程池只发起单文件一个解析任务。
+    可选 MediaInfo CLI / ffprobe，失败且剩余超时时才启动一个后备引擎。
+    总并发不超过 2，不一次提交全库任务。
     """
     progress = QtCore.Signal(int, int, str)
     batch_ready = QtCore.Signal(object)  # [(target, info, state)]
@@ -3443,6 +3949,7 @@ class ProbeWorker(QtCore.QThread):
     def __init__(
         self, jobs: list[tuple[str, str]], cache_path: Path, *,
         refresh: bool = False, timeout: float = 15, concurrency: int = 1,
+        probe_mode: str = "auto",
     ):
         super().__init__()
         self.jobs = list(jobs)
@@ -3450,17 +3957,23 @@ class ProbeWorker(QtCore.QThread):
         self.refresh = refresh
         self.timeout = timeout
         self.concurrency = max(1, min(int(concurrency), 2))
-        self.stop_event = threading.Event()  # set -> 请求取消待运行及在运行的 ffprobe
+        self.probe_mode = probe_mode
+        self.stop_event = threading.Event()  # set -> 请求停止等待或运行中的解析器
 
     def stop(self):
         self.stop_event.set()
 
-    def _probe_one(self, binary, target):
+    def _probe_one(self, ffprobe, mediainfo, target, kind):
         if self.stop_event.is_set():
             return {}, "已停止"
         try:
-            info = run_ffprobe(binary, target, self.stop_event, timeout=self.timeout)
-            return info, "视频实测"
+            info = run_video_probe(
+                target, kind, self.stop_event, self.timeout,
+                ffprobe=ffprobe, mediainfo=mediainfo, mode=self.probe_mode)
+            state = f"{info['probe_engine']} 实测"
+            if info.get("probe_fallback"):
+                state += "（后备）"
+            return info, state
         except Interrupted:
             return {}, "已停止"
         except (OSError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
@@ -3471,7 +3984,8 @@ class ProbeWorker(QtCore.QThread):
         results = []
         pending = {}
         counts = {"total": len(self.jobs), "finished": 0, "cached": 0,
-                  "measured": 0, "failed": 0, "stopped": False}
+                  "measured": 0, "failed": 0, "stopped": False,
+                  "mediainfo": 0, "ffprobe": 0, "fallback": 0, "probe_ms": 0}
         sent_progress_at = 0.0
         last_batch = time.monotonic()
 
@@ -3482,6 +3996,13 @@ class ProbeWorker(QtCore.QThread):
                 counts["cached"] += 1
             elif info.get("verified"):
                 counts["measured"] += 1
+                engine = str(info.get("probe_engine") or "")
+                if engine == "MediaInfo CLI":
+                    counts["mediainfo"] += 1
+                elif engine == "ffprobe":
+                    counts["ffprobe"] += 1
+                counts["fallback"] += int(bool(info.get("probe_fallback")))
+                counts["probe_ms"] += int(info.get("probe_elapsed_ms") or 0)
             else:
                 counts["failed"] += 1
             results.append((target, info, state))
@@ -3499,6 +4020,7 @@ class ProbeWorker(QtCore.QThread):
 
         try:
             binary = ffprobe_binary()
+            mi_binary = mediainfo_binary()
             saved = {}
             try:
                 cache = MediaIndex(self.cache_path)
@@ -3510,16 +4032,19 @@ class ProbeWorker(QtCore.QThread):
             index = 0
             total = len(self.jobs)
 
-            # 无 ffprobe 时也优先读取本地 SQLite 缓存。
-            if not binary:
+            # 无任何可用解析器也照常恢复旧 SQLite，不触碰目标视频。
+            if not binary and not mi_binary:
                 for target, kind in self.jobs:
                     if self.stop_event.is_set():
                         break
                     stored = saved.get(target)
                     if stored is not None and stored.get("verified"):
-                        deliver(target, stored, "缓存命中（14天）")
+                        deliver(target, stored, (
+                            "缓存命中（14天）" if is_current_video_info(stored)
+                            else "缓存命中（旧版字段，缺少解析器）"
+                        ))
                     else:
-                        deliver(target, filename_hint(target), "未找到 ffprobe.exe")
+                        deliver(target, filename_hint(target), "未找到 MediaInfo CLI / ffprobe.exe")
             else:
                 with ThreadPoolExecutor(
                     max_workers=self.concurrency, thread_name_prefix="CGDedupe-CD2Probe"
@@ -3541,11 +4066,13 @@ class ProbeWorker(QtCore.QThread):
                                 deliver(target, filename_hint(target), "路径待映射")
                                 continue
                             stored = saved.get(target)
-                            if stored is not None:
+                            if is_current_video_info(stored):
                                 deliver(target, stored, "缓存命中（14天）")
                                 continue
+                            # 只对本次用户主动点选的旧版缓存补齐新字段。
+                            # 若新探测失败，GUI 会保留旧的已验证信息。
 
-                            future = pool.submit(self._probe_one, binary, target)
+                            future = pool.submit(self._probe_one, binary, mi_binary, target, kind)
                             pending[future] = target
 
                         if not pending:
@@ -3566,7 +4093,7 @@ class ProbeWorker(QtCore.QThread):
                                 info, state = filename_hint(target), f"探测失败：{exc}"
                             if state == "已停止" or self.stop_event.is_set():
                                 continue
-                            if state == "视频实测":
+                            if info.get("verified"):
                                 try:
                                     if cache is not None:
                                         cache.store(target, info)
@@ -3733,10 +4260,12 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
 
     MAX_DIRECTORIES = 9
     COL = {
-        "title": 0, "count": 1, "path": 2, "quality": 3, "fps": 4,
-        "codec": 5, "size": 6, "duration": 7,
-        "play": 8, "open_folder": 9, "actions": 10,
-        "source": 11, "type": 12,
+        "title": 0, "count": 1, "path": 2,
+        "model": 3, "cq": 4, "overlap": 5,
+        "resolution": 6, "fps": 7, "bitrate": 8, "codec": 9,
+        "size": 10, "duration": 11,
+        "play": 12, "open_folder": 13, "actions": 14,
+        "source": 15, "type": 16,
     }
 
     def __init__(self, initial_directory: str | None = None):
@@ -4089,6 +4618,19 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         self.scan_workers_spin.setValue(1)
         self.scan_workers_spin.setToolTip("仅用于本地 NFO/STRM 读取；默认1；可比较4/8的实际耗时；与CD2探测并发独立")
         row2.addWidget(self.scan_workers_spin)
+        self.probe_timeout_spin = QtWidgets.QSpinBox()
+        self.probe_timeout_spin.setRange(10, 180)
+        self.probe_timeout_spin.setSingleStep(5)
+        self.probe_timeout_spin.setValue(45)
+        self.probe_timeout_spin.setSuffix(" s")
+        self.probe_timeout_spin.setFixedWidth(78)
+        self.probe_timeout_spin.setToolTip(
+            "每个视频主解析器和后备解析器共用的总超时。"
+            "本地 SSD 可选 15–25 秒；CD2/115 挂载盘建议 45–90 秒。"
+            "超时后不再次读取云端视频。"
+        )
+        row2.addWidget(QtWidgets.QLabel("视频超时"))
+        row2.addWidget(self.probe_timeout_spin)
         self.mapping_btn = QtWidgets.QPushButton("路径映射")
         row2.addWidget(self.mapping_btn)
         root.addLayout(row2)
@@ -4102,7 +4644,7 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         self.bulk_btn = QtWidgets.QPushButton("批量读取当前重复视频")
         self.bulk_btn.setToolTip(
             "读取当前筛选出的所有重复组的视频参数（不依赖分组是否展开）。"
-            "从本地缓存恢复无需访问 CD2；结果显示在番号组的「已读 X/Y」、分辨率和帧率列。"
+            "从本地缓存恢复无需访问 CD2；结果显示在版本的破解模型、CQ、重叠帧、分辨率、帧率、码率、编码列。"
         )
         self.bulk_delete_btn = QtWidgets.QPushButton("⚠ 批量清理重复项")
         self.bulk_move_btn = QtWidgets.QPushButton("批量移动覆盖")
@@ -4124,6 +4666,18 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         self.concurrent_spin.setToolTip(
             "CloudDrive2 / 115：推荐 1；允许最多 2 条同时探测。"
             "不受 CD2 上传/预处理任务数量设置控制。"
+        )
+        self.probe_mode_combo = QtWidgets.QComboBox()
+        self.probe_mode_combo.addItem("自动·MediaInfo", "auto")
+        self.probe_mode_combo.addItem("优先 ffprobe", "ffprobe_first")
+        self.probe_mode_combo.addItem("仅 MediaInfo", "mediainfo_only")
+        self.probe_mode_combo.addItem("仅 ffprobe", "ffprobe_only")
+        self.probe_mode_combo.setFixedWidth(130)
+        self.probe_mode_combo.setToolTip(
+            "自动：已安装 MediaInfo CLI 时优先读取 CD2 挂载文件，"
+            "否则使用 ffprobe；URL 默认使用 ffprobe。"
+            "仅当解析失败且剩余超时时才使用另一个引擎，不会因为没有 Jasna 就双重读取。"
+            "对比速度可改选‘优先 ffprobe’；选‘仅’可完全关闭后备。"
         )
         self.refresh_check = QtWidgets.QPushButton("重测：关闭")
         self.refresh_check.setObjectName("toggle")
@@ -4147,6 +4701,8 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         toolbar.addWidget(self.bulk_btn)
         toolbar.addWidget(self.bulk_delete_btn)
         toolbar.addWidget(self.bulk_move_btn)
+        toolbar.addWidget(QtWidgets.QLabel("解析器"))
+        toolbar.addWidget(self.probe_mode_combo)
         toolbar.addWidget(QtWidgets.QLabel("探测并发"))
         toolbar.addWidget(self.concurrent_spin)
         toolbar.addWidget(self.refresh_check)
@@ -4156,11 +4712,11 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         main.addLayout(toolbar)
 
         self.tree = QtWidgets.QTreeWidget()
-        self.tree.setColumnCount(13)
+        self.tree.setColumnCount(17)
         self.tree.setHeaderLabels([
-            "番号 / 版本", "文件/套数", "重复文件路径", "分辨率", "帧率",
-            "编码", "大小", "时长",
-            "播放", "文件夹", "操作", "视频源路径", "类型",
+            "番号 / 版本", "文件/套数", "重复文件路径",
+            "破解模型", "CQ", "重叠帧", "分辨率", "帧率", "码率", "编码",
+            "大小", "时长", "播放", "文件夹", "操作", "视频源路径", "类型",
         ])
         self.tree.setAlternatingRowColors(True)
         self.tree.setUniformRowHeights(True)
@@ -4184,7 +4740,8 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
             "单击「播放」启动 mpvnet；Ctrl+A 选中已加载行，"
             "也可用「读取全部重复视频」批量处理当前结果。"
         )
-        widths = [190, 58, 400, 105, 95, 78, 83, 74, 76, 86, 68, 340, 123]
+        widths = [190, 58, 390, 164, 58, 85, 104, 94, 152, 82,
+                  83, 74, 76, 86, 68, 340, 123]
         for index, width in enumerate(widths):
             self.tree.setColumnWidth(index, width)
         # Stretch 模式会锁定该列宽度；统一改为可拖拽的 Interactive。
@@ -4230,6 +4787,8 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         self.bulk_delete_btn.clicked.connect(self.start_bulk_cleanup_precheck)
         self.bulk_move_btn.clicked.connect(self.start_bulk_move_precheck)
         self.concurrent_spin.valueChanged.connect(self._save_settings)
+        self.probe_mode_combo.currentIndexChanged.connect(self._save_settings)
+        self.probe_timeout_spin.valueChanged.connect(self._save_settings)
         self.refresh_check.toggled.connect(self._refresh_toggle_changed)
         self.fastplay_check.toggled.connect(self._fastplay_toggle_changed)
         self.tree.itemSelectionChanged.connect(self._selection_changed)
@@ -4254,7 +4813,8 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         # 信号连接已建立；加载期间必须阻止保存，避免覆盖尚未加载的字段。
         blockers = [QtCore.QSignalBlocker(widget) for widget in (
             self.field_combo, self.minimum_spin, self.fuzzy_check, self.threshold_spin,
-            self.concurrent_spin, self.fastplay_check, self.scan_workers_spin)]
+            self.concurrent_spin, self.fastplay_check, self.scan_workers_spin,
+            self.probe_mode_combo)]
         try:
             workers = int(self.settings.get("scan_workers", 1))
         except (TypeError, ValueError):
@@ -4273,6 +4833,14 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
             threshold = 80
         self.threshold_spin.setValue(max(50, min(100, threshold)))
         self.concurrent_spin.setValue(1 if self.settings.get("probe_concurrency") not in (1, 2) else self.settings["probe_concurrency"])
+        mode = self.settings.get("probe_engine", "auto")
+        index = self.probe_mode_combo.findData(mode)
+        self.probe_mode_combo.setCurrentIndex(max(0, index))
+        try:
+            timeout_value = int(self.settings.get("probe_timeout", 45))
+        except (ValueError, TypeError):
+            timeout_value = 45
+        self.probe_timeout_spin.setValue(max(10, min(180, timeout_value)))
         self.fastplay_check.setChecked(bool(self.settings.get("fast_play", False)))
         self.fastplay_check.setText("首帧：加速" if self.fastplay_check.isChecked() else "首帧：默认")
         del blockers
@@ -4329,6 +4897,8 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
             "threshold": self.threshold_spin.value(),
             "path_mapping": dict(self.path_mapping),
             "probe_concurrency": self.concurrent_spin.value(),
+            "probe_engine": self.probe_mode_combo.currentData(),
+            "probe_timeout": self.probe_timeout_spin.value(),
             "scan_workers": self.scan_workers_spin.value(),
             "fast_play": self.fastplay_check.isChecked(),
         })
@@ -4611,7 +5181,10 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
                 f"{'已停止' if stopped else '探测完成'}："
                 f"{summary.get('finished', 0)}/{summary.get('total', 0)}，"
                 f"缓存 {summary.get('cached', 0)}，实测 {summary.get('measured', 0)}，"
-                f"失败/跳过 {summary.get('failed', 0)}"
+                f"失败/跳过 {summary.get('failed', 0)}，"
+                f"MediaInfo {summary.get('mediainfo', 0)} / ffprobe {summary.get('ffprobe', 0)}，"
+                f"后备 {summary.get('fallback', 0)}，"
+                f"平均探测 {summary.get('probe_ms', 0) / max(1, summary.get('measured', 0)) / 1000:.2f}秒"
             )
         elif stopped:
             self._set_status("任务已停止")
@@ -4813,8 +5386,20 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
             str(row.info.get("fps")) for row in checked if row.info.get("fps")
             and row.info.get("fps") != "—"
         })
-        root.setText(3, " / ".join(resolutions[:3]) + ("…" if len(resolutions) > 3 else ""))
-        root.setText(4, " / ".join(fps_values[:3]) + ("…" if len(fps_values) > 3 else ""))
+        def group_values(getter):
+            values = sorted({str(value) for row in checked
+                             if (value := getter(row.info)) and str(value) != "—"})
+            return " / ".join(values[:3]) + ("…" if len(values) > 3 else "")
+
+        root.setText(self.COL["model"], group_values(lambda i: i.get("jasna_model")))
+        root.setText(self.COL["cq"], group_values(lambda i: i.get("jasna_cq")))
+        root.setText(self.COL["overlap"], group_values(lambda i: i.get("jasna_overlap")))
+        root.setText(self.COL["resolution"],
+                     " / ".join(resolutions[:3]) + ("…" if len(resolutions) > 3 else ""))
+        root.setText(self.COL["fps"],
+                     " / ".join(fps_values[:3]) + ("…" if len(fps_values) > 3 else ""))
+        root.setText(self.COL["bitrate"], group_values(lambda i: bitrate_cell(i)[0]))
+        root.setText(self.COL["codec"], group_values(lambda i: i.get("codec")))
         # 探测信息已放在路径列的悬停提示中，不覆盖上述扫描路径。
         color = COLORS["green"] if checked and len(checked) == total else COLORS["muted"]
         root.setForeground(2, QtGui.QBrush(QtGui.QColor(color)))
@@ -4924,8 +5509,23 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         if entry.media_type in ("STRM", "视频"):
             media_label += " · 有NFO" if entry.nfo_path else " · 单文件"
         item.setText(self.COL["type"], media_label)
-        item.setText(self.COL["quality"], str(info.get("resolution") or "—"))
+        current = is_current_video_info(info)
+        for key, field in (("model", "jasna_model"), ("cq", "jasna_cq"),
+                           ("overlap", "jasna_overlap")):
+            item.setText(self.COL[key], str(info.get(field) or "—") if current else "—")
+            item.setToolTip(self.COL[key], (
+                "Jasna 参数取自视频轨或容器 Comment 里的 JSON；缺少表示未识别。"
+                + (f"\nJasna 版本：{info['jasna_version']}" if info.get("jasna_version") else "")
+                if current else (
+                    "旧视频缓存没有该字段；选中视频点击「读取视频信息」补齐"
+                    if info.get("verified") else "尚未读取真实视频信息"
+                )
+            ))
+        item.setText(self.COL["resolution"], str(info.get("resolution") or "—"))
         item.setText(self.COL["fps"], str(info.get("fps") or "—"))
+        rate_label, rate_tip = bitrate_cell(info)
+        item.setText(self.COL["bitrate"], rate_label)
+        item.setToolTip(self.COL["bitrate"], rate_tip)
         item.setText(self.COL["codec"], str(info.get("codec") or "—"))
         item.setText(self.COL["size"], human_size(info.get("size")))
         item.setText(self.COL["duration"], human_duration(info.get("duration")))
@@ -4950,7 +5550,7 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
             )
         elif entry.info.get("verified"):
             item.setForeground(
-                self.COL["quality"], QtGui.QBrush(QtGui.QColor(COLORS["green"]))
+                self.COL["resolution"], QtGui.QBrush(QtGui.QColor(COLORS["green"]))
             )
 
     def _selected_entry(self) -> MediaEntry | None:
@@ -5146,7 +5746,7 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
             confirm = QtWidgets.QMessageBox.question(
                 self, "批量探测 CD2 视频",
                 f"{scope}共有 {count} 个不同的视频源。\n\n"
-                f"并发：{self.concurrent_spin.value()}，单源超时：20秒。\n"
+                f"并发：{self.concurrent_spin.value()}，单源超时：{self.probe_timeout_spin.value()}秒。\n"
                 "读取容器/轨道元数据，优先复用14天缓存；"
                 "批量探测可能仍会触发115服务端限流。\n\n继续吗？",
                 QtWidgets.QMessageBox.StandardButton.Yes |
@@ -5159,8 +5759,9 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         worker = ProbeWorker(
             jobs, self.cache_file,
             refresh=self.refresh_check.isChecked(),
-            timeout=20,
+            timeout=self.probe_timeout_spin.value(),
             concurrency=self.concurrent_spin.value(),
+            probe_mode=self.probe_mode_combo.currentData(),
         )
         worker.batch_ready.connect(self._receive_probe_batch)
         worker.statistics.connect(self._receive_probe_statistics)
@@ -5335,7 +5936,7 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
             )
         else:
             menu.addAction("▶ 播放视频", self.play_selected)
-            menu.addAction("获取真实视频分辨率 / 帧率", self.get_video_info)
+            menu.addAction("读取视频参数 / Jasna 配置", self.get_video_info)
 
             menu.addAction("打开本 STRM / NFO 文件夹", self.open_scrape_folder)
             menu.addAction("复制真实视频地址", self.copy_video_path)
