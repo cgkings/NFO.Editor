@@ -5510,9 +5510,9 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
             media_label += " · 有NFO" if entry.nfo_path else " · 单文件"
         item.setText(self.COL["type"], media_label)
         current = is_current_video_info(info)
-        for key, field in (("model", "jasna_model"), ("cq", "jasna_cq"),
-                           ("overlap", "jasna_overlap")):
-            item.setText(self.COL[key], str(info.get(field) or "—") if current else "—")
+        for key, info_field in (("model", "jasna_model"), ("cq", "jasna_cq"),
+                            ("overlap", "jasna_overlap")):
+            item.setText(self.COL[key], str(info.get(info_field) or "—") if current else "—")
             item.setToolTip(self.COL[key], (
                 "Jasna 参数取自视频轨或容器 Comment 里的 JSON；缺少表示未识别。"
                 + (f"\nJasna 版本：{info['jasna_version']}" if info.get("jasna_version") else "")
