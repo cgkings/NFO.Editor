@@ -31,7 +31,7 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field as dataclass_field
 from difflib import SequenceMatcher
 from fractions import Fraction
 from pathlib import Path
@@ -45,7 +45,7 @@ DirectorySnapshotCache = getattr(_nfo_utils, "DirectorySnapshotCache", None)
 
 DATA_DIR_NAME = "CGDedupe_Data"
 
-# 每次 115 / CloudDrive2 真实视频删除完成后，至少间隔三秒才处理下一条。
+# 批量删除默认等待三秒；用户可在预检对话框中调整。
 BULK_DELETE_DELAY_SECONDS = 3.0
 
 
@@ -156,6 +156,23 @@ WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:[/\\]")
 
 
 ANY_URI = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+
+
+def extract_special_tags(source: str) -> str:
+    """从视频源文件名提取 _LTX_ 后的完整标签，不读取视频或文件系统。"""
+    name = str(source or "").strip()
+    if not name:
+        return ""
+    if ANY_URI.match(name):
+        try:
+            name = urllib.parse.unquote(urllib.parse.urlsplit(name).path)
+        except ValueError:
+            return ""
+    stem, extension = ntpath.splitext(ntpath.basename(name))
+    if extension.casefold() not in VIDEO_EXTS:
+        return ""
+    match = re.search(r"(?:^|_)LTX_(.+)$", stem, re.I)
+    return match.group(1) if match else ""
 
 
 def is_trailer_filename(path: str) -> bool:
@@ -342,6 +359,14 @@ def extract_number(value: str | None) -> str:
         "−": "-", "＿": "_",
     }))
 
+    # Clear standalone technical prefixes before generic number matching.
+    # Otherwise 1920x1080-ABC-123 can be parsed as a compound work code,
+    # and H-265-ABC-123 can consume the true identifier.
+    value = re.sub(
+        r"(?<![A-Za-z0-9])(?:\d{3,5}[xX×]\d{3,5}|[HX][-_. ]?26[45])(?=[-_. ]|$)",
+        " ", value, flags=re.I,
+    )
+
     match = FC2_PATTERN.search(value)
     if match:
         return f"FC2-PPV-{match.group(1)}"
@@ -387,7 +412,11 @@ def extract_number(value: str | None) -> str:
             # 与旧版相同：少于三位的序号补足三位。
             number = digits.zfill(3) if len(digits) <= 3 else digits
             suffix = (match.group(3) or "").upper()
-            if DISC_SUFFIX_PATTERN.fullmatch(suffix):
+            if (DISC_SUFFIX_PATTERN.fullmatch(suffix)
+                    or suffix in {"4K", "8K", "2K", "HD", "FHD", "UHD", "HDR",
+                                  "HEVC", "AVC", "MP4", "MKV", "STRM",
+                                  "H264", "H265", "X264", "X265",
+                                  "360P", "480P", "540P", "720P"}):
                 suffix = ""
             return f"{prefix}-{number}" + (f"-{suffix}" if suffix else "")
     return ""
@@ -770,7 +799,7 @@ class MediaEntry:
     folder: str
     edition_group: str    # 多碟的归并组
     disc: int | None = None
-    info: dict = field(default_factory=dict)
+    info: dict = dataclass_field(default_factory=dict)
     info_status: str = "未读取"
     nfo_num: str = ""     # 仅用于未识别番号日志；来自现有 NFO 解析或缓存
 
@@ -1494,13 +1523,13 @@ def _jasna_model_label(jasna: dict | None) -> str:
     weights = str(ltx.get("weights") or ltx.get("model") or "").casefold()
     if "trial" in weights:
         return "LTX · 试用测速"
-    if "distill1" in weights or "ltx-basic" in weights:
+    if re.search(r"distill1(?!\d)", weights) or "ltx-basic" in weights:
         return "LTX · 基础画质"
-    if "distill2" in weights or weights == "ltx":
+    if re.search(r"distill2(?!\d)", weights) or weights == "ltx":
         return "LTX · 标准画质"
-    if "distill4" in weights or "ltx-4step" in weights:
+    if re.search(r"distill4(?!\d)", weights) or "ltx-4step" in weights:
         return "LTX · 良好画质"
-    if "distill8" in weights or "ltx-8step" in weights:
+    if re.search(r"distill8(?!\d)", weights) or "ltx-8step" in weights:
         return "LTX · 高画质"
     if "ltx-restore" in weights or "undistilled" in weights:
         return "LTX · 顶级画质"
@@ -2970,7 +2999,7 @@ def format_bulk_preview(batch: dict) -> str:
         f"被跳过的条目：{len(batch['skipped'])}",
         f"待删扫描根目录：{batch['source_root']}",
         f"必须保留匹配副本的根目录：{batch['keep_root']}",
-        f"115/CD2 源视频连续删除间隔：至少 {BULK_DELETE_DELAY_SECONDS:.0f} 秒",
+        f"批量删除间隔：至少 {batch.get('delete_interval_seconds', BULK_DELETE_DELAY_SECONDS):g} 秒",
         "注意：所有操作均为永久删除，不进回收站；请逐条核对真实删除路径。",
         "注意：STRM 的 CD2/115 删除可能直接影响网盘原文件。",
         "注意：只检查当前已扫描的 STRM 引用；扫描范围外的引用无法自动排除。",
@@ -3030,8 +3059,11 @@ def precheck_bulk_cleanup(
     scan_roots: list[str], from_prefix: str, to_prefix: str,
     stop_event: threading.Event, notify: Callable[[int, int, str], None],
     *, operation_id: str, source_root: str, keep_root: str,
+    delete_interval_seconds: float = BULK_DELETE_DELAY_SECONDS,
 ) -> dict:
     """后台全量预检；不删任何数据，逐项安全拒绝并生成完整清单。"""
+    if not math.isfinite(delete_interval_seconds) or not 0 <= delete_interval_seconds <= 300:
+        raise ValueError("删除间隔必须为 0–300 秒")
     source_root, keep_root = validate_bulk_roots(source_root, keep_root, scan_roots)
     append_merge_delete_log(
         operation_id, "BULK_PRECHECK_START", source_root=source_root,
@@ -3110,6 +3142,7 @@ def precheck_bulk_cleanup(
         "source_root": source_root, "keep_root": keep_root,
         "all_groups": len(duplicates), "matched_groups": matched_groups,
         "plans": plans, "skipped": skipped,
+        "delete_interval_seconds": delete_interval_seconds,
     }
     check_merge_stop(stop_event)
     preview = format_bulk_preview(batch)
@@ -3134,6 +3167,8 @@ def execute_bulk_cleanup(
     *, delete_interval_seconds: float = BULK_DELETE_DELAY_SECONDS,
 ) -> dict:
     """批量删除 STRM 及本地视频；每条核对副本与快照，Event 可中断。"""
+    if not math.isfinite(delete_interval_seconds) or not 0 <= delete_interval_seconds <= 300:
+        raise ValueError("删除间隔必须为 0–300 秒")
     operation_id = batch["operation_id"]
     plans = list(batch["plans"])
     by_id = {entry.identifier: entry for entry in records}
@@ -3485,8 +3520,8 @@ def precheck_bulk_move(
         usage[nt_key(plan["destination_folder"])] += 1
     valid = []
     for plan in plans:
-        if any(usage[nt_key(plan[field])] != 1
-               for field in ("source_folder", "destination_folder")):
+        if any(usage[nt_key(plan[folder_key])] != 1
+               for folder_key in ("source_folder", "destination_folder")):
             skipped.append({"code": plan["code"],
                             "reason": "作品文件夹被多个重复组引用，无法一对一覆盖"})
         else:
@@ -4255,6 +4290,100 @@ class BulkMoveSelectionModel(QtCore.QAbstractTableModel):
     def selected_plans(self):
         return [plan for plan, checked in zip(self.plans, self.checked) if checked]
 
+class ResultTableDelegate(QtWidgets.QStyledItemDelegate):
+    """Lightweight paint-only badges and group boundaries."""
+    MODEL_COLORS = {
+        "LTX · 顶级画质": ("#F0E6FC", "#7938B0"),
+        "LTX · 高画质": ("#DDEDFE", "#205FB1"),
+        "LTX · 良好画质": ("#DDF3EB", "#167A61"),
+        "LTX · 标准画质": ("#E0F3F6", "#197B8B"),
+        "LTX · 基础画质": ("#FFF0D9", "#956018"),
+        "LTX · 试用测速": ("#FCE5DC", "#A64C28"),
+        "BasicVSR++ (老模型)": ("#E9EDF2", "#536478"),
+    }
+    RES_COLORS = {
+        "8k": ("#FBE8CE", "#956018"),
+        "4k": ("#EDE2FC", "#7735AF"),
+        "2k": ("#DFEBFD", "#2460B8"),
+        "1080p": ("#DDF2E7", "#167549"),
+        "720p": ("#FFF0D9", "#956018"),
+        "sd": ("#FCE5DE", "#A34C3A"),
+    }
+
+    def paint(self, painter, option, index):
+        parent = index.parent()
+        is_group = not parent.isValid() and isinstance(
+            index.siblingAtColumn(0).data(Qt.ItemDataRole.UserRole), dict
+        ) and index.siblingAtColumn(0).data(Qt.ItemDataRole.UserRole).get("kind") == "group"
+        value = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        palette = None
+        if parent.isValid() and value:
+            if index.column() == 3:
+                palette = self.MODEL_COLORS.get(value, ("#EDF0F4", "#64748B"))
+            elif index.column() == 6:
+                palette = self.RES_COLORS.get(value.lower(), ("#EDF0F4", "#64748B"))
+            elif index.column() == 17:
+                palette = ("#FFF0D9", "#956018")
+        is_folder = index.column() == 13 and value in ("打开", "全部打开")
+        if palette or is_folder:
+            if is_folder:
+                palette = ("#EAF1FC", "#366CE9")
+            opt = QtWidgets.QStyleOptionViewItem(option)
+            self.initStyleOption(opt, index)
+            opt.text = ""
+            style = opt.widget.style() if opt.widget else QtWidgets.QApplication.style()
+            style.drawControl(QtWidgets.QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
+            painter.save()
+            painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+            font = QtGui.QFont(option.font)
+            font.setBold(True)
+            painter.setFont(font)
+            metrics = QtGui.QFontMetrics(font)
+            rect = option.rect.adjusted(5, 5, -5, -5)
+            width = max(0, min(rect.width(), 32 if is_folder and not is_group else metrics.horizontalAdvance(value) + 18))
+            rect.setWidth(width)
+            rect.moveCenter(option.rect.center())
+            if rect.width() > 0 and rect.height() > 0:
+                painter.setPen(QtCore.Qt.PenStyle.NoPen)
+                painter.setBrush(QtGui.QColor(palette[0]))
+                painter.drawRoundedRect(rect, 4, 4)
+                painter.setPen(QtGui.QColor(palette[1]))
+                if is_folder and not is_group:
+                    center = rect.center()
+                    x, y = center.x() - 8, center.y() - 6
+                    path = QtGui.QPainterPath()
+                    path.moveTo(x, y + 2)
+                    path.lineTo(x, y)
+                    path.lineTo(x + 6, y)
+                    path.lineTo(x + 8, y + 2)
+                    path.lineTo(x + 16, y + 2)
+                    path.lineTo(x + 16, y + 12)
+                    path.lineTo(x, y + 12)
+                    path.closeSubpath()
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.setPen(QtGui.QPen(QtGui.QColor(palette[1]), 1.5))
+                    painter.drawPath(path)
+                else:
+                    painter.drawText(rect.adjusted(6, 0, -6, 0), Qt.AlignmentFlag.AlignCenter,
+                                     metrics.elidedText(value, Qt.TextElideMode.ElideRight, max(0, rect.width()-12)))
+            painter.restore()
+        else:
+            if is_group:
+                opt = QtWidgets.QStyleOptionViewItem(option)
+                opt.state &= ~QtWidgets.QStyle.StateFlag.State_HasFocus
+                super().paint(painter, opt, index)
+            else:
+                super().paint(painter, option, index)
+        if is_group:
+            painter.save()
+            painter.fillRect(option.rect.x(), option.rect.y(), option.rect.width(), 4,
+                             QtGui.QColor("#C7D3E3"))
+            if index.column() == 2:
+                painter.fillRect(option.rect.x(), option.rect.y()+4, 4,
+                                 max(0, option.rect.height()-4), QtGui.QColor("#4679C9"))
+            painter.restore()
+
+
 class NfoDuplicateFinder(QtWidgets.QWidget):
     """主窗口：继续使用原 cg_dedupe.py 的 PySide6，保留番号/系列、目录配置、查重。"""
 
@@ -4265,7 +4394,7 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         "resolution": 6, "fps": 7, "bitrate": 8, "codec": 9,
         "size": 10, "duration": 11,
         "play": 12, "open_folder": 13, "actions": 14,
-        "source": 15, "type": 16,
+        "source": 15, "type": 16, "special_tags": 17,
     }
 
     def __init__(self, initial_directory: str | None = None):
@@ -4331,7 +4460,7 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         self._child_render_timer = QtCore.QTimer(self)
         self._child_render_timer.setSingleShot(True)
         self._child_render_timer.timeout.connect(self._render_children_queue)
-        self._group_header_brush = QtGui.QBrush(QtGui.QColor(COLORS["pale"]))
+        self._group_header_brush = QtGui.QBrush(QtGui.QColor("#DEE8F5"))
         self.folder_worker = None
         self._current_probe_stats = {}
 
@@ -4497,12 +4626,13 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
                 border:1px solid {COLORS['line']}; border-radius:6px;
                 selection-background-color:#DCE9FF; selection-color:{COLORS['ink']};
             }}
-            QTreeWidget::item {{min-height:27px; padding:3px;}}
+            QTreeWidget::item {{min-height:32px; padding:3px;}}
+            QTreeWidget::item:hover {{background:#EDF4FF;}}
             QTreeWidget::item:selected {{
                 background:#DCE9FF; color:{COLORS['ink']};
             }}
             QHeaderView::section {{
-                background:#EAF1FA; border:0; border-right:1px solid #DFE6F0;
+                background:#E9EEF5; border:0; border-bottom:1px solid #DCE4EE;
                 padding:8px 5px; font-weight:700;
             }}
             QProgressBar {{
@@ -4712,12 +4842,13 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         main.addLayout(toolbar)
 
         self.tree = QtWidgets.QTreeWidget()
-        self.tree.setColumnCount(17)
+        self.tree.setColumnCount(18)
         self.tree.setHeaderLabels([
             "番号 / 版本", "文件/套数", "重复文件路径",
             "破解模型", "CQ", "重叠帧", "分辨率", "帧率", "码率", "编码",
-            "大小", "时长", "播放", "文件夹", "操作", "视频源路径", "类型",
+            "大小", "时长", "播放", "文件夹", "操作", "视频源路径", "类型", "特殊标签",
         ])
+        self.tree.setItemDelegate(ResultTableDelegate(self.tree))
         self.tree.setAlternatingRowColors(True)
         self.tree.setUniformRowHeights(True)
         self.tree.setRootIsDecorated(True)
@@ -4737,13 +4868,24 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         self.tree.header().setStretchLastSection(False)
         self.tree.setToolTip(
             "单击「文件夹」打开此目录（番号组则打开整组）；"
-            "单击「播放」启动 mpvnet；Ctrl+A 选中已加载行，"
-            "也可用「读取全部重复视频」批量处理当前结果。"
+            "双击版本播放；右键更多操作；Ctrl+A 选中已加载行。"
         )
-        widths = [190, 58, 390, 164, 58, 85, 104, 94, 152, 82,
-                  83, 74, 76, 86, 68, 340, 123]
+        widths = [190, 76, 340, 164, 52, 75, 82, 88, 110, 70,
+                  86, 94, 64, 96, 64, 340, 123, 148]
         for index, width in enumerate(widths):
             self.tree.setColumnWidth(index, width)
+        # Move visual sections only: all existing click/sort handlers retain logical indices.
+        header = self.tree.header()
+        header.setSectionsMovable(True)
+        for visual, logical in enumerate((2, 3, 17, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 0, 1, 12, 14, 16)):
+            header.moveSection(header.visualIndex(logical), visual)
+        self.tree.setTreePosition(self.COL["path"])
+        for key in ("title", "count", "play", "actions", "type"):
+            self.tree.setColumnHidden(self.COL[key], True)
+        header.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
+        for key in ("path", "source"):
+            self.tree.headerItem().setTextAlignment(
+                self.COL[key], Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         # Stretch 模式会锁定该列宽度；统一改为可拖拽的 Interactive。
         # 初始仍使用上方配置的 400px，用户之后可以自由拖动表头分隔线。
         self.tree.header().setSectionResizeMode(
@@ -5270,7 +5412,7 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         self.stat_labels[2].setText(str(versions_total))
         if not groups and self.duplicates:
             notice = QtWidgets.QTreeWidgetItem(self.tree)
-            notice.setText(0, "已发现重复，但当前筛选未显示任何组")
+            notice.setText(self.COL["path"], "已发现重复，但当前筛选未显示任何组")
             notice.setText(
                 self.COL["path"],
                 f"总计 {total_groups} 组；当前至少 {minimum} 套，"
@@ -5309,7 +5451,7 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
                         + "\n\n仅供查重参考；永久删除前请确认实际视频内容。"
                     )
                 unique_dirs = unique_group_folders(entries)
-                root.setText(self.COL["open_folder"], "全部")
+                root.setText(self.COL["open_folder"], "全部打开")
                 root.setToolTip(
                     self.COL["open_folder"],
                     f"单击打开本组 {len(unique_dirs)} 个不同文件夹"
@@ -5322,11 +5464,11 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
                 self._update_group_summary(code)
                 font = root.font(0)
                 font.setBold(True)
-                root.setFont(0, font)
+                root.setFont(self.COL["path"], font)
                 for col in range(self.tree.columnCount()):
                     root.setBackground(col, self._group_header_brush)
                 placeholder = QtWidgets.QTreeWidgetItem(root)
-                placeholder.setText(0, "正在分批加载本组版本…")
+                placeholder.setText(self.COL["path"], "正在加载版本…")
                 placeholder.setData(
                     0, Qt.ItemDataRole.UserRole, {"kind": "placeholder"}
                 )
@@ -5356,53 +5498,19 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         total = len(sources)
         checked = [row for row in sources if row.info.get("verified")]
         cached = sum("缓存" in row.info_status for row in checked)
-        # 本列显示扫描目录中真实存在的文件路径，不是视频探测状态，
-        # 也不是 STRM 首行指向的远程/本地视频源地址。
-        media_paths = [
-            entry.media_path for entry in entries
-            if entry.media_type in ("视频", "STRM")
-        ]
-        if media_paths:
-            visible_paths = "；".join(media_paths[:2])
-            if len(media_paths) > 2:
-                visible_paths += f"；…（其余 {len(media_paths) - 2} 个，展开查看）"
-            root.setText(2, visible_paths)
-            root.setToolTip(
-                2,
-                "本组扫描到的重复视频/STRM 文件路径：\n"
-                + "\n".join(media_paths[:25])
-                + (f"\n……其余 {len(media_paths) - 25} 条请展开查看" if len(media_paths) > 25 else "")
-                + f"\n\n探测进度：已读 {len(checked)}/{total}"
-                + (f"；缓存 {cached}" if cached else ""),
-            )
-        else:
-            root.setText(2, "—（仅 NFO，无视频文件）")
-            root.setToolTip(2, "此重复组只有 NFO 元数据，没有视频或 STRM 文件。")
-        resolutions = sorted({
-            str(row.info.get("resolution")) for row in checked if row.info.get("resolution")
-            and row.info.get("resolution") != "—"
-        })
-        fps_values = sorted({
-            str(row.info.get("fps")) for row in checked if row.info.get("fps")
-            and row.info.get("fps") != "—"
-        })
-        def group_values(getter):
-            values = sorted({str(value) for row in checked
-                             if (value := getter(row.info)) and str(value) != "—"})
-            return " / ".join(values[:3]) + ("…" if len(values) > 3 else "")
+        root.setText(self.COL["path"], f"{code} × {total}")
+        aliases = sorted({entry.code for entry in entries if entry.code}, key=number_sort_key)
+        root.setToolTip(self.COL["path"], "原始番号：" + " / ".join(aliases))
+        duration_col = self.COL["duration"]
+        root.setText(duration_col, f"已读 {len(checked)}/{total}")
+        root.setToolTip(duration_col, f"已读 {len(checked)}/{total}；缓存 {cached}")
+        color = COLORS["green"] if total and len(checked) == total else (
+            COLORS["amber"] if checked else COLORS["muted"])
+        root.setForeground(duration_col, QtGui.QBrush(QtGui.QColor(color)))
+        for key in ("duration", "open_folder"):
+            root.setTextAlignment(self.COL[key], Qt.AlignmentFlag.AlignCenter)
+        root.setTextAlignment(self.COL["path"], Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
-        root.setText(self.COL["model"], group_values(lambda i: i.get("jasna_model")))
-        root.setText(self.COL["cq"], group_values(lambda i: i.get("jasna_cq")))
-        root.setText(self.COL["overlap"], group_values(lambda i: i.get("jasna_overlap")))
-        root.setText(self.COL["resolution"],
-                     " / ".join(resolutions[:3]) + ("…" if len(resolutions) > 3 else ""))
-        root.setText(self.COL["fps"],
-                     " / ".join(fps_values[:3]) + ("…" if len(fps_values) > 3 else ""))
-        root.setText(self.COL["bitrate"], group_values(lambda i: bitrate_cell(i)[0]))
-        root.setText(self.COL["codec"], group_values(lambda i: i.get("codec")))
-        # 探测信息已放在路径列的悬停提示中，不覆盖上述扫描路径。
-        color = COLORS["green"] if checked and len(checked) == total else COLORS["muted"]
-        root.setForeground(2, QtGui.QBrush(QtGui.QColor(color)))
 
     def _group_expanded(self, group_item: QtWidgets.QTreeWidgetItem):
         """自动/手动展开同一路径：子项统一入队，避免数千个 QTimer 竞争。"""
@@ -5512,7 +5620,10 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         current = is_current_video_info(info)
         for key, info_field in (("model", "jasna_model"), ("cq", "jasna_cq"),
                             ("overlap", "jasna_overlap")):
-            item.setText(self.COL[key], str(info.get(info_field) or "—") if current else "—")
+            value = str(info.get(info_field) or "—") if current else "—"
+            if key == "model" and value.strip() in ("", "—", "-"):
+                value = "未知档位"
+            item.setText(self.COL[key], value)
             item.setToolTip(self.COL[key], (
                 "Jasna 参数取自视频轨或容器 Comment 里的 JSON；缺少表示未识别。"
                 + (f"\nJasna 版本：{info['jasna_version']}" if info.get("jasna_version") else "")
@@ -5529,12 +5640,23 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         item.setText(self.COL["codec"], str(info.get("codec") or "—"))
         item.setText(self.COL["size"], human_size(info.get("size")))
         item.setText(self.COL["duration"], human_duration(info.get("duration")))
+        for key in ("model", "special_tags", "cq", "overlap", "resolution", "fps", "bitrate",
+                    "codec", "size", "duration", "open_folder"):
+            item.setTextAlignment(self.COL[key], Qt.AlignmentFlag.AlignCenter)
+        for key in ("path", "source"):
+            item.setTextAlignment(self.COL[key], Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        for key in ("path", "source"):
+            item.setForeground(self.COL[key], QtGui.QBrush(QtGui.QColor("#64748B")))
         if entry.target_kind in ("path", "url"):
             item.setText(self.COL["play"], "播放")
         else:
             item.setText(self.COL["play"], "—")
         item.setText(self.COL["open_folder"], "打开")
         item.setText(self.COL["actions"], "更多")
+        source = entry.target or entry.raw_target
+        tags = extract_special_tags(source) if entry.media_type in ("视频", "STRM") else ""
+        item.setText(self.COL["special_tags"], tags)
+        item.setToolTip(self.COL["special_tags"], tags)
         item.setText(self.COL["source"], entry.target or entry.media_path)
         item.setToolTip(
             self.COL["source"], f"{entry.target or entry.media_path}\n{entry.info_status}"
@@ -5695,6 +5817,8 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
             QtCore.QTimer.singleShot(0, self.close)
 
     def _header_clicked(self, index):
+        if index == self.COL["path"]:
+            index = self.COL["title"]
         if index not in (self.COL["title"], self.COL["count"]):
             return
         if index == self.sort_column:
@@ -5747,8 +5871,7 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
                 self, "批量探测 CD2 视频",
                 f"{scope}共有 {count} 个不同的视频源。\n\n"
                 f"并发：{self.concurrent_spin.value()}，单源超时：{self.probe_timeout_spin.value()}秒。\n"
-                "读取容器/轨道元数据，优先复用14天缓存；"
-                "批量探测可能仍会触发115服务端限流。\n\n继续吗？",
+                "优先使用 14 天缓存；读取可能触发 115 限流。继续？",
                 QtWidgets.QMessageBox.StandardButton.Yes |
                 QtWidgets.QMessageBox.StandardButton.No,
                 QtWidgets.QMessageBox.StandardButton.No,
@@ -6237,11 +6360,8 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         dialog.setMinimumWidth(750)
         layout = QtWidgets.QVBoxLayout(dialog)
         message = QtWidgets.QLabel(
-            f"当前扫描得到 {len(self.duplicates)} 个重复番号组（不受筛选影响）。\n"
-            "请选择「要删除的一侧」及「必须保留的一侧」；两边不能相同或嵌套。\n"
-            "下一步只进行预检。STRM 将删除指向的源视频及安全作品目录；"
-            "本地视频只删除安全的作品目录或明确指定的单个视频文件。"
-            "所有删除均为永久删除，STRM 的 115/CD2 源视频需特别确认。"
+            f"共 {len(self.duplicates)} 个重复组（含筛选外）。请选择待删、保留目录。\n"
+            "本步骤只预检，不删除文件。"
         )
         message.setWordWrap(True)
         layout.addWidget(message)
@@ -6257,11 +6377,24 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         keep_combo.setMinimumWidth(530)
         form.addRow("删除重复项所在目录：", delete_combo)
         form.addRow("保留另一份所在目录：", keep_combo)
+        delay_spin = QtWidgets.QDoubleSpinBox(dialog)
+        delay_spin.setRange(0, 300)
+        delay_spin.setDecimals(1)
+        delay_spin.setSingleStep(0.5)
+        delay_spin.setSuffix(" 秒")
+        try:
+            delay = float(self.settings.get("delete_interval_seconds", BULK_DELETE_DELAY_SECONDS))
+            if not math.isfinite(delay):
+                raise ValueError("invalid delay")
+        except (TypeError, ValueError):
+            delay = BULK_DELETE_DELAY_SECONDS
+        delay_spin.setValue(max(0, min(300, delay)))
+        delay_spin.setToolTip("每次删除尝试结束后的最短等待；115/CD2 建议至少 3 秒，0 表示不主动等待。")
+        form.addRow("删除间隔：", delay_spin)
         layout.addLayout(form)
         caution = QtWidgets.QLabel(
-            "⚠ 115/CD2 挂载文件删除可能直接影响网盘原件；"
-            "本地视频所在目录有其他媒体时只删选定视频，不删整个目录。"
-            "保留副本无效、路径变更或存在共享源视频时均跳过。"
+            "⚠ 永久删除，不进回收站。STRM 清理可能删除 115/CD2 网盘原件。\n"
+            "保留副本无效、路径变化或共享源冲突时跳过；含其他媒体时不整目录删除。"
         )
         caution.setWordWrap(True)
         layout.addWidget(caution)
@@ -6287,6 +6420,8 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         layout.addWidget(buttons)
         if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
             return
+        self.settings["delete_interval_seconds"] = delay_spin.value()
+        self._save_settings()
         source_root = str(delete_combo.currentData())
         keep_root = str(keep_combo.currentData())
         operation_id = (
@@ -6298,6 +6433,7 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
             self.path_mapping.get("source_prefix", ""),
             self.path_mapping.get("target_prefix", ""), operation_id,
             source_root=source_root, keep_root=keep_root,
+            delete_interval_seconds=delay_spin.value(),
         )
         self._begin_task(
             worker,
@@ -6376,8 +6512,7 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
             f"（其中只删视频文件 {local_file_count} 项）。\n"
             f"待删扫描目录：{batch['source_root']}\n"
             f"必须保留目录：{batch['keep_root']}\n"
-            "本地视频只清理待删侧；含其他影片的文件夹不会整删。"
-            "STRM 会额外删除映射的真实源视频。"
+            "STRM 同时清理真实源视频；本地目录含其他影片时不整删。"
         )
         explanation.setWordWrap(True)
         layout.addWidget(explanation)
@@ -6413,8 +6548,8 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
             f"将永久清理 {ready} 项：STRM {strm_count} 项，本地视频 {local_count} 项。\n"
             f"待删目录：{batch['source_root']}\n"
             f"保留目录：{batch['keep_root']}\n"
-            "所有删除均不进入回收站；115/CD2 删除可能影响网盘原件。\n"
-            f"源视频删除间隔至少 {BULK_DELETE_DELAY_SECONDS:g} 秒。\n\n"
+            "永久删除，不进回收站；可能影响网盘原件。\n"
+            f"删除间隔：{batch.get('delete_interval_seconds', BULK_DELETE_DELAY_SECONDS):g} 秒。\n\n"
             f"已核对预览中的全部真实路径后，请输入：{confirm_word}",
             QtWidgets.QLineEdit.EchoMode.Normal,
         )
@@ -6465,8 +6600,7 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         layout = QtWidgets.QVBoxLayout(dialog)
         message = QtWidgets.QLabel(
             f"本次扫描发现 {len(self.duplicates)} 个重复番号组。\n"
-            "从已扫描的根目录中选择「源」与「目标」，两个目录必须不同且不嵌套。\n"
-            "每个番号只在两侧分别唯一定位到一个作品文件夹时才会进入预览。"
+            "请选择不同且不嵌套的源、目标目录。仅预览两侧唯一匹配的作品。"
         )
         message.setWordWrap(True)
         layout.addWidget(message)
@@ -6861,6 +6995,7 @@ class BulkDeleteWorker(QtCore.QThread):
         records: list[MediaEntry], roots: list[str], from_prefix: str,
         to_prefix: str, operation_id: str, *,
         source_root: str, keep_root: str, confirmed_batch: dict | None = None,
+        delete_interval_seconds: float = BULK_DELETE_DELAY_SECONDS,
     ):
         super().__init__()
         self.phase = phase
@@ -6873,6 +7008,7 @@ class BulkDeleteWorker(QtCore.QThread):
         self.source_root = source_root
         self.keep_root = keep_root
         self.confirmed_batch = confirmed_batch
+        self.delete_interval_seconds = delete_interval_seconds
         self.stop_event = threading.Event()  # set() = 请求停止，退出后主线程清理
         self.outcome = None
 
@@ -6888,6 +7024,7 @@ class BulkDeleteWorker(QtCore.QThread):
                     self.from_prefix, self.to_prefix, self.stop_event,
                     self.progress.emit, operation_id=self.operation_id,
                     source_root=self.source_root, keep_root=self.keep_root,
+                    delete_interval_seconds=self.delete_interval_seconds,
                 )
             elif self.phase == "execute":
                 if not self.confirmed_batch:
@@ -6899,6 +7036,7 @@ class BulkDeleteWorker(QtCore.QThread):
                     self.confirmed_batch, self.records, self.roots,
                     self.from_prefix, self.to_prefix, self.stop_event,
                     self.progress.emit,
+                    delete_interval_seconds=self.confirmed_batch.get("delete_interval_seconds", self.delete_interval_seconds),
                 )
             else:
                 raise ValueError(f"不支持的批量任务阶段：{self.phase}")
