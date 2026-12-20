@@ -40,7 +40,12 @@ from typing import Callable
 # 目录快照是 nfo_utils 的可选加速能力：旧版共享工具文件未必提供此类。
 # 缺少时继续使用本文件内已经实现的实时 os.scandir 扫描，不替换 nfo_utils。
 # 删除/移动的安全预检始终使用实时文件系统状态，不能依赖缓存快照。
-import nfo_utils as _nfo_utils
+try:
+    import nfo_utils as _nfo_utils
+except ModuleNotFoundError as exc:
+    if exc.name != "nfo_utils":
+        raise
+    _nfo_utils = None
 DirectorySnapshotCache = getattr(_nfo_utils, "DirectorySnapshotCache", None)
 
 DATA_DIR_NAME = "CGDedupe_Data"
@@ -1458,9 +1463,9 @@ def format_fps(value) -> str:
 
 
 # 仅新增 JSON 字段，绝不改动 video_cache SQLite 表/既有键。
-# v2/v3 均兼容：v3 有原始 JSON 时本地升级到 v4，绝不强制重读 115。
-VIDEO_INFO_SCHEMA = 4
-VIDEO_INFO_COMPAT_SCHEMAS = (2, 3, 4)
+# 旧缓存有原始 JSON 时本地升级，没有原始 JSON 则继续显示已有字段。
+VIDEO_INFO_SCHEMA = 5
+VIDEO_INFO_COMPAT_SCHEMAS = (2, 3, 4, 5)
 
 
 def _jasna_json_from_comment(comment: str) -> dict | None:
@@ -1480,7 +1485,7 @@ def _jasna_json_from_comment(comment: str) -> dict | None:
         for offset in reversed(candidates[-128:]):
             try:
                 obj, _end = decoder.raw_decode(comment[start + offset:])
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, RecursionError):
                 continue
             if isinstance(obj, dict) and obj.get("jasna"):
                 return obj
@@ -1513,59 +1518,169 @@ def extract_jasna_tags(streams: list[dict], container: dict) -> dict | None:
     return None
 
 
-def _jasna_model_label(jasna: dict | None) -> str:
-    """跟随 MediaInfo for Jasna 2.1.14 的设置名称，不代表实测画质。"""
-    if not isinstance(jasna, dict):
-        return ""
-    ltx = jasna.get("ltx")
-    if not isinstance(ltx, dict):
-        return "BasicVSR++ (老模型)"
-    weights = str(ltx.get("weights") or ltx.get("model") or "").casefold()
+_LTX_LABELS = {
+    "basic": "基础画质", "standard": "标准画质", "good": "良好画质",
+    "high": "高画质", "top": "顶级画质", "trial": "试用测速", "unknown": "未知档位",
+}
+
+
+def _ltx_tier(weights: str) -> tuple[str, str]:
+    """Upper-level display only; never used when selecting files to delete."""
+    weights = weights.casefold()
     if "trial" in weights:
-        return "LTX · 试用测速"
+        return "trial", "试用"
     if re.search(r"distill1(?!\d)", weights) or "ltx-basic" in weights:
-        return "LTX · 基础画质"
+        return "basic", "基础"
     if re.search(r"distill2(?!\d)", weights) or weights == "ltx":
-        return "LTX · 标准画质"
+        return "standard", "标准"
     if re.search(r"distill4(?!\d)", weights) or "ltx-4step" in weights:
-        return "LTX · 良好画质"
+        return "good", "良好"
     if re.search(r"distill8(?!\d)", weights) or "ltx-8step" in weights:
-        return "LTX · 高画质"
-    if "ltx-restore" in weights or "undistilled" in weights:
-        return "LTX · 顶级画质"
-    return "LTX · 未知档位"
+        return "high", "高画质"
+    match = re.search(r"distill([0-9]{1,6})(?!\d)|ltx-([0-9]{1,6})step", weights)
+    if match and (steps := int(match.group(1) or match.group(2))) > 0:
+        return "custom", f"{steps}步"
+    if "undistilled" in weights or ("ltx-restore" in weights and "distill" not in weights):
+        return "top", "顶级"
+    return "unknown", "未知"
 
 
-def _jasna_overlap(jasna: dict | None) -> str:
-    if not isinstance(jasna, dict):
-        return ""
-    ltx = jasna.get("ltx")
-    if isinstance(ltx, dict):
-        val = ltx.get("overlap")
-        if val is not None and not isinstance(val, bool):
-            try:
-                num = float(val)
-                if math.isfinite(num) and num >= 0:
-                    return f"{math.floor(num + .5)} 帧"
-            except (TypeError, ValueError, OverflowError):
-                pass
-        hop = ltx.get("window_hop")
-        if hop is not None and not isinstance(hop, bool):
-            try:
-                value = 121 - float(hop)
-                if math.isfinite(value) and 0 < value < 121:
-                    return f"{math.floor(value + .5)} 帧"
-            except (TypeError, ValueError, OverflowError):
-                pass
-    val = jasna.get("temporal_overlap")
-    if val is not None and not isinstance(val, bool):
-        try:
-            num = float(val)
-            if math.isfinite(num) and num >= 0:
-                return f"{math.floor(num + .5)} 帧"
-        except (TypeError, ValueError, OverflowError):
-            pass
+def _ltx_generation(weights: str) -> str:
+    for prefix, pattern in (("A", r"alpha(\d+)"), ("B", r"beta(\d+)"),
+                            ("RC", r"(?:^|[-_])rc(\d+)"), ("V", r"(?:^|[-_])v(\d+)(?:[-_.]|$)")):
+        match = re.search(pattern, weights, re.I)
+        if match:
+            return prefix + match.group(1)[:8]
     return ""
+
+
+def _as_dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _setting_name(value) -> str:
+    if value is True:
+        return "已开启"
+    if isinstance(value, dict):
+        if value.get("enabled") is False or value.get("applied") is False:
+            return ""
+        value = value.get("model") or value.get("quality")
+    if not isinstance(value, str) or value.strip().casefold() in {"", "none", "off", "false", "0"}:
+        return ""
+    return value.strip()[:128]
+
+
+def _overlap_value(value) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+        return numeric if math.isfinite(numeric) and numeric >= 0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _segment_value(ltx: dict, name: str, i: int):
+    value = ltx.get(name)
+    return (value[min(i, len(value) - 1)] if value else None) if isinstance(value, list) else value
+
+
+def _jasna_display(jasna: dict | None) -> dict:
+    if not isinstance(jasna, dict):
+        return {}
+    ltx = jasna.get("ltx")
+    out = _as_dict(jasna.get("output"))
+    options = _as_dict(out.get("encoder_options"))
+    display = {
+        "jasna_version": str(jasna.get("jasna") or "")[:64],
+        "jasna_frame_generation": _setting_name(out.get("frame_generation")),
+        "jasna_retarget_high_fps": out.get("retarget_high_fps") is True,
+        "jasna_upscale": _setting_name(out.get("upscale")),
+        "jasna_secondary": _setting_name(jasna.get("secondary_restoration")),
+        "jasna_deinterlace": _setting_name(out.get("deinterlace")),
+        "jasna_encoder": _setting_name(out.get("encoder")),
+        "jasna_preset": _setting_name(options.get("preset")),
+    }
+    detection = _as_dict(jasna.get("detection"))
+    display["jasna_detector"] = _setting_name(detection.get("model"))
+    threshold = _overlap_value(detection.get("threshold"))
+    if threshold is not None:
+        display["jasna_threshold"] = f"{threshold:g}"
+    for name, label in (("cq", "CQ"), ("crf", "CRF"), ("global_quality", "ICQ"), ("icq", "ICQ")):
+        n = _overlap_value(options.get(name))
+        if n is not None and n > 0:
+            display["jasna_quality_label"] = label
+            display["jasna_quality_value"] = f"{n:g}"
+            break
+    if not isinstance(ltx, dict):
+        restore = jasna.get("restoration_model")
+        if restore is None:
+            restore = jasna.get("restoration")
+            restore = restore.get("model") if isinstance(restore, dict) else restore
+        only_enhance = (isinstance(restore, str) and restore.strip().casefold() == "none"
+                        or not restore and not jasna.get("detection")
+                        and jasna.get("temporal_overlap") is None
+                        and not _setting_name(jasna.get("secondary_restoration")))
+        display.update(jasna_tier="enhance" if only_enhance else "basicvsr",
+                       jasna_model="仅全片增强 (未去码)" if only_enhance else "BasicVSR++ (老模型)")
+        overlap = _overlap_value(jasna.get("temporal_overlap"))
+        if overlap is not None:
+            display["jasna_overlap"] = f"{math.floor(overlap + .5)} 帧"
+        return display
+
+    segment_count = max((len(ltx[key]) for key in ("weights", "large_canvas", "overlap", "window_hop")
+                         if isinstance(ltx.get(key), list)), default=0)
+    display["jasna_vae_encoder"] = _setting_name(ltx.get("vae_encoder"))
+    display["jasna_vae_decoder"] = _setting_name(ltx.get("vae_decoder"))
+    display["jasna_local_superres"] = _setting_name(ltx.get("super_res"))
+    canvas = ltx.get("large_canvas")
+    if type(canvas) is bool:
+        display["jasna_canvas"] = "开（768px）" if canvas else "关（512px）"
+    elif isinstance(canvas,list) and canvas and all(type(v) is bool for v in canvas[:64]):
+        display["jasna_canvas"] = ("分段开关混合" if any(canvas[:64]) and not all(canvas[:64]) else
+                                    "分段开（768px）" if all(canvas[:64]) else "分段关（512px）")
+    # Display never walks arbitrarily large segment arrays embedded in a media comment.
+    weights, shorts, overlaps, fast, tiers = [], [], [], [], []
+    window = _overlap_value(ltx.get("window_size")) or 121
+    for i in range(max(1, min(64, segment_count))):
+        weight = _segment_value(ltx, "weights", i) or ltx.get("model") or ""
+        weight = weight[:512] if isinstance(weight, str) else ""
+        weights.append(weight)
+        tier, short = _ltx_tier(weight)
+        tiers.append((tier, short))
+        if short not in shorts:
+            shorts.append(short)
+        overlap = _overlap_value(_segment_value(ltx, "overlap", i))
+        if overlap is None:
+            hop = _overlap_value(_segment_value(ltx, "window_hop", i))
+            if hop is not None and 0 < hop < window:
+                overlap = window - hop
+        if overlap is not None:
+            frames = math.floor(overlap + .5)
+            if frames not in overlaps:
+                overlaps.append(frames)
+        fast.append(bool(re.search(r"nvfp4|fp4", weight, re.I)))
+    generation = _ltx_generation(" ".join(weights))
+    tier, short = tiers[0]
+    if segment_count > 1:
+        high = any(t in {"high", "top"} or (t == "custom" and int(s[:-1]) >= 8) for t, s in tiers)
+        tier = "relay_high" if high else "relay"
+        title = "分段接力"
+        display["jasna_relay"] = "+".join(shorts)[:128]
+    else:
+        title = short + "蒸馏" if tier == "custom" else _LTX_LABELS[tier]
+        version = re.search(r"\b[0-9]{1,3}\.[0-9]{1,3}(?:\.[0-9]{1,3})?\b", display["jasna_version"])
+        if version and tier in {"high", "top"}:
+            parts = tuple(map(int, version[0].split(".")))
+            if parts[0] == 0 and (parts + (0,))[:3] <= (0, 11, 2):
+                title += "（旧版标准）" if tier == "high" else "（旧版最佳）"
+    fast_label = ("部分开启 · NVFP4" if any(fast) and not all(fast) else
+                  "开启 · NVFP4" if all(fast) or ltx.get("fast") is True or ltx.get("fast_mode") is True else "未开启")
+    display.update(jasna_model="LTX · " + title + (f" ({generation})" if generation else ""),
+                   jasna_tier=tier, jasna_generation=generation, jasna_fast=fast_label)
+    if overlaps:
+        display["jasna_overlap"] = "/".join(map(str, overlaps))[:128] + " 帧"
+    return display
 
 
 def _jasna_cq(jasna: dict | None) -> str:
@@ -1577,7 +1692,10 @@ def _jasna_cq(jasna: dict | None) -> str:
     if value is None or isinstance(value, bool):
         return ""
     if isinstance(value, (int, float)):
-        return f"{value:g}" if math.isfinite(float(value)) else ""
+        try:
+            return f"{value:g}" if math.isfinite(float(value)) else ""
+        except OverflowError:
+            return ""
     text = str(value).strip()
     return text[:24] if text and re.fullmatch(r"\d+(?:\.\d+)?", text) else ""
 
@@ -1646,7 +1764,7 @@ def _probe_store_raw(info: dict, parsed: dict) -> dict:
 
 
 def _reparse_cached_video_info(info: dict) -> dict:
-    """离线重解析 v3 原始媒体 JSON；有界解压，绝不打开云端视频。
+    """离线重解析旧版原始媒体 JSON；有界解压，绝不打开云端视频。
 
     原 14 天 TTL 不因本地字段重新解析而延长；失败则保留历史已验证信息。
     """
@@ -1677,7 +1795,7 @@ def _reparse_cached_video_info(info: dict) -> dict:
             if key in info:
                 fresh[key] = info[key]
         fresh["raw_probe_z"] = packed
-        return fresh
+        return {**info, **fresh}
     except (ValueError, TypeError, MemoryError, zlib.error, UnicodeError, binascii.Error):
         return info
 
@@ -1755,8 +1873,26 @@ def _mi_jasna(tracks: list[dict]) -> dict | None:
     return None
 
 
+def _hdr_label(fields: str) -> str:
+    for pattern, label in ((r"dolby.?vision|dovi", "杜比视界"), (r"hdr10\+|2094.?40", "HDR10+"),
+                           (r"hlg|arib.std.b67", "HLG"), (r"hdr10|smpte.?2084|\bpq\b", "HDR10/PQ"),
+                           (r"\bhdr\b", "HDR")):
+        if re.search(pattern, fields, re.I):
+            return label
+    return ""
+
+
+def _pixel_format_fields(video: dict) -> tuple[int | None, str]:
+    fmt = str(video.get("pix_fmt") or "").casefold()
+    match = re.fullmatch(r"yuva?j?(420|422|444)p(?:(9|10|12|14|16)(?:le|be))?", fmt)
+    depth = _mi_int(video.get("bits_per_raw_sample")) or _mi_int(video.get("bits_per_sample"))
+    if not match:
+        return depth, ""
+    return depth or int(match.group(2) or 8), ":".join(match.group(1))
+
+
 def parse_mediainfo_result(data: dict) -> dict:
-    """解析官方 MediaInfo CLI --Output=JSON 输出；与 ffprobe 共用七项字段。"""
+    """解析官方 MediaInfo CLI --Output=JSON 输出。"""
     media = data.get("media") if isinstance(data, dict) else None
     tracks = media.get("track") if isinstance(media, dict) else None
     if not isinstance(tracks, list):
@@ -1780,13 +1916,13 @@ def parse_mediainfo_result(data: dict) -> dict:
     video_rate = _mi_bitrate(video.get("BitRate"))
     overall_rate = _mi_bitrate(general.get("OverallBitRate"))
     hdr_fields = " ".join(str(video.get(name) or "") for name in
-                          ("HDR_Format", "transfer_characteristics", "colour_primaries"))
+                          ("HDR_Format", "HDR_Format_Commercial", "Transfer_Characteristics",
+                           "transfer_characteristics", "colour_primaries"))
     return {
         "metadata_schema": VIDEO_INFO_SCHEMA,
-        "jasna_model": _jasna_model_label(jasna),
+        "jasna_model": "", "jasna_overlap": "", "jasna_version": "",
+        **_jasna_display(jasna),
         "jasna_cq": _jasna_cq(jasna),
-        "jasna_overlap": _jasna_overlap(jasna),
-        "jasna_version": str(jasna.get("jasna") or "")[:64] if jasna else "",
         "video_bitrate": video_rate,
         "overall_bitrate": overall_rate,
         "width": width, "height": height,
@@ -1794,6 +1930,12 @@ def parse_mediainfo_result(data: dict) -> dict:
         "fps": fps,
         "codec": str(video.get("Format") or video.get("CodecID") or "—").upper(),
         "audio": "、".join(audio),
+        "bit_depth": _mi_int(video.get("BitDepth")),
+        "chroma_subsampling": str(video.get("ChromaSubsampling") or "")[:32],
+        "hdr_label": _hdr_label(hdr_fields),
+        "subtitle_count": sum(isinstance(t, dict) and str(t.get("@type", "")).lower() == "text"
+                              and str(t.get("Format") or "").casefold() not in {"timecode", "chapter", "chapters"}
+                              and str(t.get("CodecID") or "").casefold() != "tmcd" for t in tracks),
         "size": _mi_int(general.get("FileSize")),
         "duration": _mi_duration(general.get("Duration") or video.get("Duration")),
         "bitrate": video_rate or overall_rate,
@@ -1838,12 +1980,12 @@ def parse_ffprobe_result(data: dict) -> dict:
     jasna = extract_jasna_tags(streams, fmt)
     video_rate = to_int(video.get("bit_rate"))
     overall_rate = to_int(fmt.get("bit_rate"))
+    depth, chroma = _pixel_format_fields(video)
     return {
         "metadata_schema": VIDEO_INFO_SCHEMA,
-        "jasna_model": _jasna_model_label(jasna),
+        "jasna_model": "", "jasna_overlap": "", "jasna_version": "",
+        **_jasna_display(jasna),
         "jasna_cq": _jasna_cq(jasna),
-        "jasna_overlap": _jasna_overlap(jasna),
-        "jasna_version": str(jasna.get("jasna") or "")[:64] if jasna else "",
         "video_bitrate": video_rate,
         "overall_bitrate": overall_rate,
         "width": width,
@@ -1852,6 +1994,12 @@ def parse_ffprobe_result(data: dict) -> dict:
         "fps": fps,
         "codec": str(video.get("codec_name") or "—").upper(),
         "audio": "、".join(audio),
+        "bit_depth": depth,
+        "chroma_subsampling": chroma,
+        "hdr_label": _hdr_label(" ".join((str(video.get("color_transfer") or ""),
+            *(str(side.get("side_data_type") or "") for side in (video.get("side_data_list") or [])
+              if isinstance(side, dict))))),
+        "subtitle_count": sum(t.get("codec_type") == "subtitle" for t in streams),
         "size": to_int(fmt.get("size")),
         "duration": to_float(fmt.get("duration")),
         "bitrate": video_rate or overall_rate,  # 兼容旧字段；显示时必须区分来源。
@@ -4292,14 +4440,21 @@ class BulkMoveSelectionModel(QtCore.QAbstractTableModel):
 
 class ResultTableDelegate(QtWidgets.QStyledItemDelegate):
     """Lightweight paint-only badges and group boundaries."""
+    MODEL_TIER_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+    # 淡底、深字；颜色参考 MediaInfo for Jasna 的模型档位卡片。
+    TIER_COLORS = {
+        "top": ("#ECFDF5", "#047857"), "high": ("#F5F3FF", "#6D28D9"),
+        "good": ("#F0FDFA", "#0F766E"), "standard": ("#EFF6FF", "#1D4ED8"),
+        "basic": ("#FFFBEB", "#B45309"), "trial": ("#FEF2F2", "#DC2626"),
+        "basicvsr": ("#F1F5F9", "#475569"), "relay": ("#F0F9FF", "#0369A1"),
+        "relay_high": ("#F5F3FF", "#6D28D9"), "enhance": ("#F0F9FF", "#0369A1"),
+        "custom": ("#F0F9FF", "#0369A1"), "unknown": ("#F1F5F9", "#475569"),
+    }
     MODEL_COLORS = {
-        "LTX · 顶级画质": ("#F0E6FC", "#7938B0"),
-        "LTX · 高画质": ("#DDEDFE", "#205FB1"),
-        "LTX · 良好画质": ("#DDF3EB", "#167A61"),
-        "LTX · 标准画质": ("#E0F3F6", "#197B8B"),
-        "LTX · 基础画质": ("#FFF0D9", "#956018"),
-        "LTX · 试用测速": ("#FCE5DC", "#A64C28"),
-        "BasicVSR++ (老模型)": ("#E9EDF2", "#536478"),
+        "LTX · 顶级画质": TIER_COLORS["top"], "LTX · 高画质": TIER_COLORS["high"],
+        "LTX · 良好画质": TIER_COLORS["good"], "LTX · 标准画质": TIER_COLORS["standard"],
+        "LTX · 基础画质": TIER_COLORS["basic"], "LTX · 试用测速": TIER_COLORS["trial"],
+        "BasicVSR++ (老模型)": TIER_COLORS["basicvsr"],
     }
     RES_COLORS = {
         "8k": ("#FBE8CE", "#956018"),
@@ -4318,10 +4473,14 @@ class ResultTableDelegate(QtWidgets.QStyledItemDelegate):
         value = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
         palette = None
         if parent.isValid() and value:
-            if index.column() == 3:
-                palette = self.MODEL_COLORS.get(value, ("#EDF0F4", "#64748B"))
+            if index.column() == 3 and value != "—":
+                palette = self.TIER_COLORS.get(index.data(self.MODEL_TIER_ROLE)) or self.MODEL_COLORS.get(value)
+            elif index.column() == 4 and value != "—":
+                palette = ("#EEF2FF", "#4338CA")
+            elif index.column() == 5 and value != "—":
+                palette = ("#F1F5F9", "#475569")
             elif index.column() == 6:
-                palette = self.RES_COLORS.get(value.lower(), ("#EDF0F4", "#64748B"))
+                palette = self.RES_COLORS.get(value.lower())
             elif index.column() == 17:
                 palette = ("#FFF0D9", "#956018")
         is_folder = index.column() == 13 and value in ("打开", "全部打开")
@@ -4399,10 +4558,11 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
 
     def __init__(self, initial_directory: str | None = None):
         super().__init__()
-        # 按 .py/.exe 所在目录定位 config、log；首次扫描前不创建目录。
+        # 按 .py/.exe 所在目录定位 config、log；布局与扫描设置独立保存。
         self.data_dir = program_data_dir()
         self._storage_active = self.data_dir.is_dir()
         self.settings_file = self.data_dir / "settings.json"
+        self.layout_file = self.data_dir / "cg_dedupe_layout.json"
         self.cache_file = self.data_dir / "video_index.sqlite3"
         self.merge_log_file = program_log_dir() / "merge_delete.jsonl"
         # 新设置始终写入 config；旧便携目录及 APPDATA 仅作首次读取备选。
@@ -4465,6 +4625,7 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         self._current_probe_stats = {}
 
         self._init_ui()
+        self._restore_result_layout()
         # PyInstaller --icon 只设置 EXE 文件图标，不会自动设置 Qt 窗口/任务栏图标。
         # 在 QApplication 和主窗口均已创建后，把同一图标应用到应用及主窗口。
         self._load_app_icon()
@@ -4477,7 +4638,7 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         # 后面的 _set_status 同时更新文字及悬停提示，无需设置两次。
         self._set_status(
             f"数据目录：{self.data_dir}"
-            + ("" if self._storage_active else "（首次扫描后自动生成）")
+            + ("" if self._storage_active else "（首次扫描或正常退出时自动生成）")
         )
         # 仅 Qt 主线程负责心跳；后台监视器只在 GUI 连续 12 秒无法响应
         # 时写入 Python 各线程堆栈，便于区分 Qt 绘制和磁盘/网络阻塞。
@@ -4577,7 +4738,8 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
     def _init_ui(self):
         """紧凑工作台：设置/统计/工具栏占可用窗口高度约 1/3 以内。"""
         self.setWindowTitle(f"{APP_TITLE}  v{APP_VERSION}")
-        self.resize(1520, 860)
+        area = self.screen().availableGeometry()
+        self.resize(min(1640, area.width() - 32), min(860, area.height() - 48))
         self.setMinimumSize(1090, 650)
         # 窗口图标在 __init__ 中统一加载；这里不重复创建 QPixmap/QIcon。
         self.setStyleSheet(f"""
@@ -4845,11 +5007,13 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         self.tree.setColumnCount(18)
         self.tree.setHeaderLabels([
             "番号 / 版本", "文件/套数", "重复文件路径",
-            "破解模型", "CQ", "重叠帧", "分辨率", "帧率", "码率", "编码",
+            "Jasna 模型", "质量参数", "重叠帧", "分辨率", "帧率", "码率", "编码",
             "大小", "时长", "播放", "文件夹", "操作", "视频源路径", "类型", "特殊标签",
         ])
         self.tree.setItemDelegate(ResultTableDelegate(self.tree))
         self.tree.setAlternatingRowColors(True)
+        self.tree.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.tree.setHorizontalScrollMode(QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.tree.setUniformRowHeights(True)
         self.tree.setRootIsDecorated(True)
         self.tree.setIndentation(20)
@@ -4870,12 +5034,13 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
             "单击「文件夹」打开此目录（番号组则打开整组）；"
             "双击版本播放；右键更多操作；Ctrl+A 选中已加载行。"
         )
-        widths = [190, 76, 340, 164, 52, 75, 82, 88, 110, 70,
-                  86, 94, 64, 96, 64, 340, 123, 148]
+        widths = [190, 76, 240, 200, 90, 88, 80, 66, 110, 70,
+                  78, 78, 64, 72, 64, 220, 123, 136]
         for index, width in enumerate(widths):
             self.tree.setColumnWidth(index, width)
         # Move visual sections only: all existing click/sort handlers retain logical indices.
         header = self.tree.header()
+        header.setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Interactive)
         header.setSectionsMovable(True)
         for visual, logical in enumerate((2, 3, 17, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 0, 1, 12, 14, 16)):
             header.moveSection(header.visualIndex(logical), visual)
@@ -4886,11 +5051,7 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         for key in ("path", "source"):
             self.tree.headerItem().setTextAlignment(
                 self.COL[key], Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        # Stretch 模式会锁定该列宽度；统一改为可拖拽的 Interactive。
-        # 初始仍使用上方配置的 400px，用户之后可以自由拖动表头分隔线。
-        self.tree.header().setSectionResizeMode(
-            self.COL["path"], QtWidgets.QHeaderView.ResizeMode.Interactive
-        )
+        # 路径不自动撑宽，保留紧凑初始值与手动拖拽；悬停可查看完整路径。
         # 不调用 Windows 原生 QStyle.standardIcon 作为每条记录的图标；
         # 在海量树节点中反复绘制 Windows HBITMAP 可能造成句柄/绘制压力。
         # 播放、打开、更多按钮仍由文字列和点击事件实现。
@@ -5028,6 +5189,32 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
     def _set_status(self, text: str):
         self.status_label.setText(text)
         self.status_label.setToolTip(text)
+
+    def _restore_result_layout(self):
+        # Qt 按当前屏幕布局校正保存的几何位置，防止窗口留在已拔掉的显示器上。
+        layout = json_load(self.layout_file)
+        geometry = layout.get("result_window_geometry")
+        if isinstance(geometry, str) and 0 < len(geometry) <= 1024:
+            try:
+                self.restoreGeometry(QtCore.QByteArray(bytes.fromhex(geometry)))
+            except ValueError:
+                pass
+        widths = layout.get("result_column_widths")
+        if isinstance(widths, dict):
+            header = self.tree.header()
+            for key, column in self.COL.items():
+                width = widths.get(key)
+                if type(width) is int and header.minimumSectionSize() <= width <= header.maximumSectionSize():
+                    self.tree.setColumnWidth(column, width)
+
+    def _save_result_layout(self):
+        self.writer.submit(self.layout_file, {
+            "result_window_geometry": bytes(self.saveGeometry()).hex(),
+            "result_column_widths": {
+                key: self.tree.columnWidth(column) for key, column in self.COL.items()
+                if not self.tree.isColumnHidden(column)
+            },
+        })
 
     def _save_settings(self):
         self.settings.update({
@@ -5618,26 +5805,48 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
             media_label += " · 有NFO" if entry.nfo_path else " · 单文件"
         item.setText(self.COL["type"], media_label)
         current = is_current_video_info(info)
-        for key, info_field in (("model", "jasna_model"), ("cq", "jasna_cq"),
-                            ("overlap", "jasna_overlap")):
-            value = str(info.get(info_field) or "—") if current else "—"
-            if key == "model" and value.strip() in ("", "—", "-"):
-                value = "未知档位"
-            item.setText(self.COL[key], value)
-            item.setToolTip(self.COL[key], (
-                "Jasna 参数取自视频轨或容器 Comment 里的 JSON；缺少表示未识别。"
-                + (f"\nJasna 版本：{info['jasna_version']}" if info.get("jasna_version") else "")
-                if current else (
-                    "旧视频缓存没有该字段；选中视频点击「读取视频信息」补齐"
-                    if info.get("verified") else "尚未读取真实视频信息"
-                )
-            ))
+        item.setData(self.COL["model"], ResultTableDelegate.MODEL_TIER_ROLE,
+                     info.get("jasna_tier") if current else None)
+        jasna_tip = "Jasna 参数取自视频轨或容器的 JSON 标签；空白不等于未处理。"
+        if current:
+            for label, field in (("Jasna 版本", "jasna_version"), ("模型代数", "jasna_generation"),
+                                 ("分段", "jasna_relay"), ("快速模式", "jasna_fast"),
+                                 ("补帧设置", "jasna_frame_generation"), ("全片增强设置", "jasna_upscale"),
+                                 ("大画布", "jasna_canvas"), ("VAE 编码", "jasna_vae_encoder"),
+                                 ("VAE 解码", "jasna_vae_decoder"), ("检测模型", "jasna_detector"),
+                                 ("检测阈值", "jasna_threshold"), ("局部超分", "jasna_local_superres"),
+                                 ("二次修复", "jasna_secondary"), ("去交错", "jasna_deinterlace"),
+                                 ("输出编码器", "jasna_encoder"), ("编码预设", "jasna_preset")):
+                if info.get(field):
+                    jasna_tip += f"\n{label}：{info[field]}"
+            if info.get("jasna_retarget_high_fps"):
+                jasna_tip += "\n已设置高帧率重定向"
+        else:
+            jasna_tip = ("旧视频缓存没有该字段" if info.get("verified") else "尚未读取真实视频信息")
+        quality = info.get("jasna_quality_value") or info.get("jasna_cq")
+        quality = f"{info.get('jasna_quality_label') or 'CQ'} {quality}" if quality else "—"
+        for key, value in (("model", info.get("jasna_model")), ("cq", quality),
+                           ("overlap", info.get("jasna_overlap"))):
+            item.setText(self.COL[key], str(value or "—") if current else "—")
+            item.setToolTip(self.COL[key], jasna_tip)
         item.setText(self.COL["resolution"], str(info.get("resolution") or "—"))
         item.setText(self.COL["fps"], str(info.get("fps") or "—"))
         rate_label, rate_tip = bitrate_cell(info)
         item.setText(self.COL["bitrate"], rate_label)
         item.setToolTip(self.COL["bitrate"], rate_tip)
         item.setText(self.COL["codec"], str(info.get("codec") or "—"))
+        spec = [f"编码：{info.get('codec') or '—'}"]
+        if info.get("bit_depth"):
+            spec.append(f"位深：{info['bit_depth']} bit")
+        if info.get("chroma_subsampling"):
+            spec.append(f"色度：{info['chroma_subsampling']}")
+        if info.get("hdr_label") or info.get("hdr"):
+            spec.append(f"动态范围：{info.get('hdr_label') or info['hdr']}")
+        if info.get("audio"):
+            spec.append(f"音频编码：{info['audio']}")
+        if info.get("subtitle_count"):
+            spec.append(f"内封字幕：{info['subtitle_count']} 条")
+        item.setToolTip(self.COL["codec"], "\n".join(spec))
         item.setText(self.COL["size"], human_size(info.get("size")))
         item.setText(self.COL["duration"], human_duration(info.get("duration")))
         for key in ("model", "special_tags", "cq", "overlap", "resolution", "fps", "bitrate",
@@ -5669,10 +5878,6 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         if entry.target_kind in ("unmapped", "invalid"):
             item.setForeground(
                 self.COL["source"], QtGui.QBrush(QtGui.QColor(COLORS["red"]))
-            )
-        elif entry.info.get("verified"):
-            item.setForeground(
-                self.COL["resolution"], QtGui.QBrush(QtGui.QColor(COLORS["green"]))
             )
 
     def _selected_entry(self) -> MediaEntry | None:
@@ -6867,6 +7072,7 @@ class NfoDuplicateFinder(QtWidgets.QWidget):
         if not self.close_save_requested:
             self.close_save_requested = True
             self._save_settings()
+            self._save_result_layout()
             self.writer.stop_event.set()
             self._gui_watchdog_stop.set()
             self._gui_heartbeat_timer.stop()
